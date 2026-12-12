@@ -129,8 +129,11 @@ func betterPassage(a, b passageScore, segA, segB string) bool {
 	return segA < segB
 }
 
-func pickBestPassage(group []itemRow, query []passageTerms) itemRow {
+func pickBestPassage(group []*itemRow, query []passageTerms) itemRow {
 	n := len(group)
+	if n == 1 {
+		return *group[0]
+	}
 	scores := make([]passageScore, n)
 	seen := map[string]struct{}{}
 	folded := slices.IndexFunc(query, func(q passageTerms) bool { return q.analyzer.Name == keywords.Folded.Name })
@@ -236,7 +239,7 @@ func pickBestPassage(group []itemRow, query []passageTerms) itemRow {
 			bestIdx = i
 		}
 	}
-	return group[bestIdx]
+	return *group[bestIdx]
 }
 
 var passageOrder = searchOrder{field: "segmentId"}

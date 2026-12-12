@@ -15,62 +15,78 @@ import (
 type passageChoices struct {
 	rows      []itemRow
 	index     map[candidateID]int
-	ambiguous map[candidateID][]itemRow
+	ambiguous map[candidateID][]*itemRow
 }
 
 func groupPassageRows(rows []itemRow, expected int) *passageChoices {
 	g := &passageChoices{
 		rows:      make([]itemRow, 0, expected),
 		index:     make(map[candidateID]int, expected),
-		ambiguous: make(map[candidateID][]itemRow),
+		ambiguous: make(map[candidateID][]*itemRow),
 	}
 	g.addRows(rows)
 	return g
 }
 
-func (g *passageChoices) put(key candidateID, row itemRow) {
-	if pos, ok := g.index[key]; ok {
-		g.rows[pos] = row
-		return
-	}
+func (g *passageChoices) appendRow(key candidateID, row itemRow) {
 	g.index[key] = len(g.rows)
 	g.rows = append(g.rows, row)
 }
 
+type passageSegments map[candidateID]struct{}
+
+func (seen passageSegments) add(row itemRow) bool {
+	if row.SegmentID == "" {
+		return false
+	}
+	key := rowCandidateKey(row, false)
+	if _, dup := seen[key]; dup {
+		return false
+	}
+	seen[key] = struct{}{}
+	return true
+}
+
 // addRows may run again after an individual Version recovery. Discard
 // duplicate segments across both windows before identifying alternatives.
+// Only alternatives borrow the scan buffers, and only until scoring.
 func (g *passageChoices) addRows(rows []itemRow) {
 	if len(rows) == 0 {
 		return
 	}
-	seenSegments := make(map[candidateID]struct{}, len(rows)+len(g.rows))
+	seen := make(passageSegments, len(rows)+len(g.rows))
 	for _, row := range g.rows {
-		seenSegments[rowCandidateKey(row, false)] = struct{}{}
+		seen.add(row)
 	}
 	for _, group := range g.ambiguous {
 		for _, row := range group {
-			seenSegments[rowCandidateKey(row, false)] = struct{}{}
+			seen.add(*row)
 		}
 	}
-	for _, row := range rows {
-		if row.SegmentID == "" {
+	for i := range rows {
+		row := &rows[i]
+		if !seen.add(*row) {
 			continue
 		}
-		segment := rowCandidateKey(row, false)
-		if _, dup := seenSegments[segment]; dup {
-			continue
-		}
-		seenSegments[segment] = struct{}{}
-		key := rowCandidateKey(row, true)
+		key := rowCandidateKey(*row, true)
 		first, ok := g.index[key]
 		if !ok {
-			g.put(key, row)
+			g.appendRow(key, *row)
 		} else if group := g.ambiguous[key]; len(group) > 0 {
 			g.ambiguous[key] = append(group, row)
 		} else {
-			g.ambiguous[key] = []itemRow{g.rows[first], row}
+			g.ambiguous[key] = []*itemRow{&g.rows[first], row}
 		}
 	}
+}
+
+func (g *passageChoices) selectBest(query []passageTerms) {
+	for key, group := range g.ambiguous {
+		if len(group) > 0 {
+			g.rows[g.index[key]] = pickBestPassage(group, query)
+		}
+	}
+	clear(g.ambiguous)
 }
 
 func coveredVersions[V any](items []content.Candidate, seen map[candidateID]V) int {
@@ -86,10 +102,10 @@ func coveredVersions[V any](items []content.Candidate, seen map[candidateID]V) i
 	return n
 }
 
-func (g *passageChoices) missing(items []content.Candidate) []content.Candidate {
+func missingVersions[V any](items []content.Candidate, seen map[candidateID]V) []content.Candidate {
 	var missing []content.Candidate
 	for i := range items {
-		if _, ok := g.index[candidateKey(items[i], true)]; !ok {
+		if _, ok := seen[candidateKey(items[i], true)]; !ok {
 			missing = append(missing, items[i])
 		}
 	}
@@ -106,7 +122,7 @@ func (g *passageChoices) textFilter(ctx context.Context) (filter, int) {
 	ids := make([]candidateID, 0, count)
 	for _, group := range g.ambiguous {
 		for _, row := range group {
-			ids = append(ids, rowCandidateKey(row, false))
+			ids = append(ids, rowCandidateKey(*row, false))
 		}
 	}
 	slices.SortFunc(ids, func(a, b candidateID) int {
@@ -152,6 +168,13 @@ func (p *sparsePassages) resolve(ctx context.Context, g *passageChoices) (bool, 
 		return false, nil
 	}
 	pin, n := g.textFilter(ctx)
+	// Release the metadata windows before reading text. Keep the Version
+	// keys and reuse their slots for the new rows. A Version missing from
+	// the response keeps its original representative.
+	for key, group := range g.ambiguous {
+		clear(group)
+		g.ambiguous[key] = group[:0]
+	}
 	// Retain room for a seed and replacement during a swap.
 	rows, err := p.store.searchPinnedPassageText(ctx, p.collection, p.where, pin, passageOrder, 2*n, 0)
 	if errors.Is(err, errResponseLimit) {
@@ -160,24 +183,16 @@ func (p *sparsePassages) resolve(ctx context.Context, g *passageChoices) (bool, 
 	if err != nil {
 		return false, err
 	}
-	byItem := make(map[candidateID][]itemRow, len(g.ambiguous))
-	seen := make(map[candidateID]struct{}, len(rows))
-	for _, row := range rows {
-		if row.SegmentID == "" {
+	seen := make(passageSegments, len(rows))
+	for i := range rows {
+		if !seen.add(rows[i]) {
 			continue
 		}
-		segment := rowCandidateKey(row, false)
-		if _, dup := seen[segment]; dup {
-			continue
-		}
-		seen[segment] = struct{}{}
-		key := rowCandidateKey(row, true)
-		if len(g.ambiguous[key]) > 0 {
-			byItem[key] = append(byItem[key], row)
+		key := rowCandidateKey(rows[i], true)
+		if group, ok := g.ambiguous[key]; ok {
+			g.ambiguous[key] = append(group, &rows[i])
 		}
 	}
-	for key, group := range byItem {
-		g.put(key, pickBestPassage(group, p.query))
-	}
+	g.selectBest(p.query)
 	return false, nil
 }

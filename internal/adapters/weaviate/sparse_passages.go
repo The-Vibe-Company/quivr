@@ -39,9 +39,17 @@ func (p *sparsePassages) ungrouped(ctx context.Context, ranked []content.Candida
 	if err != nil || len(rows) != scanLimit {
 		return rows, false, err
 	}
-	present := groupPassageRows(rows, min(len(rows), len(ranked)))
+	// No representative selection here. We only need to know which
+	// Versions survived the bounded scan.
+	seen := make(passageSegments, len(rows))
+	present := make(map[candidateID]struct{}, min(len(rows), len(ranked)))
+	for _, row := range rows {
+		if seen.add(row) {
+			present[rowCandidateKey(row, true)] = struct{}{}
+		}
+	}
 	bounded := ranked[:min(len(ranked), selectK)]
-	if missing := present.missing(bounded); len(missing) > 0 {
+	if missing := missingVersions(bounded, present); len(missing) > 0 {
 		recovered, err := p.store.recoverMissingPassages(ctx, p.collection, p.where, missing, passagesPerTopItem)
 		if err != nil {
 			return nil, false, err
@@ -134,15 +142,12 @@ func (p *sparsePassages) readTop(ctx context.Context, top []content.Candidate, d
 		if d, ok := dense[key]; ok {
 			delete(g.ambiguous, key)
 			if _, present := g.index[key]; !present {
-				g.put(key, denseRow(d))
+				g.appendRow(key, denseRow(d))
 			}
 		}
 	}
 	if inline {
-		for key, group := range g.ambiguous {
-			g.put(key, pickBestPassage(group, p.query))
-		}
-		clear(g.ambiguous)
+		g.selectBest(p.query)
 		if p.includeLead {
 			for _, row := range rows {
 				row.rememberDisplay(p.display)
@@ -160,7 +165,7 @@ func (p *sparsePassages) readTop(ctx context.Context, top []content.Candidate, d
 // A full shared scan may contain only one high-passage Version. Recover
 // omitted Versions individually, with the original per-Version limits.
 func (p *sparsePassages) recover(ctx context.Context, g *passageChoices, items []content.Candidate, limit int, dense map[candidateID]content.Candidate) error {
-	missing := g.missing(items)
+	missing := missingVersions(items, g.index)
 	if len(missing) == 0 {
 		return nil
 	}
@@ -183,7 +188,11 @@ func (g *passageChoices) addDenseTail(tail []content.Candidate, dense map[candid
 		for i := range tail {
 			key := candidateKey(tail[i], true)
 			if d, ok := dense[key]; ok {
-				g.put(key, denseRow(d))
+				if pos, ok := g.index[key]; ok {
+					g.rows[pos] = denseRow(d)
+				} else {
+					g.appendRow(key, denseRow(d))
+				}
 				supplied++
 			}
 		}
@@ -224,7 +233,7 @@ func (g *passageChoices) promote(tail []content.Candidate, more *passageChoices,
 			if !found {
 				continue
 			}
-			g.put(key, more.rows[pos])
+			g.appendRow(key, more.rows[pos])
 			if group := more.ambiguous[key]; slots > 0 && len(group) > 0 {
 				g.ambiguous[key] = group
 			}
@@ -254,7 +263,7 @@ func (p *sparsePassages) resolveWithTail(ctx context.Context, g *passageChoices,
 	}
 	for key, pos := range more.index {
 		if _, ok := g.index[key]; !ok {
-			g.put(key, more.rows[pos])
+			g.appendRow(key, more.rows[pos])
 		}
 	}
 	return exhausted, nil
