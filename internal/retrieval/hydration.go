@@ -245,11 +245,30 @@ func candidateKeyOf(f content.Candidate) candidateKey {
 	return candidateKey{f.SegmentID, f.GenerationID, f.VersionID, f.EvaluationPlugin, f.EvaluationSpace}
 }
 
+// A transcript references one canonical batch entry or a hit of a
+// composed profile. The source is immutable once the round publishes it.
 type hydratedCandidate struct {
-	content.Hydrated
+	batch    map[int]content.Hydrated
+	index    int
+	composed *content.Hydrated
 	// Only the exact canonical lookup can reuse this entry. Composed hits
 	// and delegated reads leave the key unset.
 	key candidateKey
+}
+
+func (entry hydratedCandidate) hit() content.Hydrated {
+	if entry.composed != nil {
+		return *entry.composed
+	}
+	return entry.batch[entry.index]
+}
+
+// reserveHits sizes the transcript from the first nonempty batch. The
+// caller holds sv.mu while recording the hits.
+func (sv *server) reserveHits(n int) {
+	if sv.hydrated == nil && n > 0 {
+		sv.hydrated = make(map[string]hydratedCandidate, n)
+	}
 }
 
 type segmentationKey struct {
@@ -277,7 +296,7 @@ func (sv *server) hydrationInputs(found []content.Candidate, enforced, inlineLea
 	for i, f := range found {
 		key := candidateKeyOf(f)
 		if entry, cached := sv.hydrated[f.SegmentID]; cached && entry.key == key {
-			h := entry.Hydrated
+			h := entry.hit()
 			if f.IncludeLead && inlineLeads && h.Lead == nil && h.Segment.Derivation.Ordinal > 0 {
 				h.Lead = sv.leads[segmentationKeyOf(h, f)]
 			}
@@ -330,11 +349,12 @@ func (sv *server) hydrate(ctx context.Context, found []content.Candidate) (map[i
 	}
 	sv.mu.Lock()
 	defer sv.mu.Unlock()
+	sv.reserveHits(len(hydrated))
 	for j, f := range batch {
 		h, ok := hydrated[j]
 		if enforced {
 			if ok {
-				sv.hydrated[h.Segment.ID] = hydratedCandidate{Hydrated: h}
+				sv.hydrated[h.Segment.ID] = hydratedCandidate{batch: hydrated, index: j}
 			}
 			continue
 		}
@@ -360,13 +380,14 @@ func (sv *server) hydrate(ctx context.Context, found []content.Candidate) (map[i
 			}
 			sv.leads[segmentationKeyOf(h, f)] = h.Lead
 		}
-		if entry := sv.hydrated[h.Segment.ID]; entry.key == key && h.Lead == nil {
-			h.Lead = entry.Lead
+		if entry, exists := sv.hydrated[h.Segment.ID]; exists && entry.key == key && h.Lead == nil {
+			h.Lead = entry.hit().Lead
+			hydrated[j] = h
 		}
 		if at != nil {
 			out[at[j]] = h
 		}
-		sv.hydrated[h.Segment.ID] = hydratedCandidate{Hydrated: h, key: key}
+		sv.hydrated[h.Segment.ID] = hydratedCandidate{batch: hydrated, index: j, key: key}
 	}
 	return out, nil
 }

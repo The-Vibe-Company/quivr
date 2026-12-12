@@ -118,8 +118,8 @@ func (r *profileRun) rankProfile(ctx, parentCtx context.Context) (Result, error)
 	sv := server{
 		s: r.service, api: api, scope: r.scope, routes: r.routes, spaces: spaces, plan: plan,
 		byGeneration: make(map[string]*Route, len(r.routes)),
-		hydrated:     map[string]hydratedCandidate{}, vectors: map[string][]float32{},
-		timing: r.timing, chain: r.chain, frames: append(slices.Clone(r.ancestors), spend),
+		vectors:      map[string][]float32{},
+		timing:       r.timing, chain: r.chain, frames: append(slices.Clone(r.ancestors), spend),
 		canFallback: r.canFallback,
 	}
 	for i := range r.routes {
@@ -266,7 +266,7 @@ func (r *profileRun) ranked(ctx context.Context, session *plugins.RetrievalSessi
 	r.result.Degraded = r.chain.degradations()
 	r.result.Hits = slices.Grow(r.result.Hits, len(ranking.Hits))
 	for _, h := range ranking.Hits {
-		r.result.Hits = append(r.result.Hits, Hit{Hydrated: hydrated[h.SegmentID].Hydrated, Explanation: h.Explanation, Score: h.Score})
+		r.result.Hits = append(r.result.Hits, Hit{Hydrated: hydrated[h.SegmentID].hit(), Explanation: h.Explanation, Score: h.Score})
 	}
 	out := r.withUsage(session.Round())
 	if out.Usage.OverObjective {

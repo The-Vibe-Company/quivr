@@ -374,9 +374,10 @@ func (sv *server) serveProfile(ctx context.Context, q Request, c plugins.Candida
 			}
 		}
 		sv.mu.Lock()
+		sv.reserveHits(len(result.Hits))
 		for i := range result.Hits {
 			h := &result.Hits[i]
-			sv.hydrated[h.Segment.ID] = hydratedCandidate{Hydrated: h.Hydrated}
+			sv.hydrated[h.Segment.ID] = hydratedCandidate{composed: &h.Hydrated}
 		}
 		sv.mu.Unlock()
 	}
