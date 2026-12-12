@@ -41,11 +41,11 @@ const thumbnailReadConcurrency = plugins.MaxCandidateThumbnails
 
 type thumbnailLeg struct {
 	out      []plugins.Candidate
-	hydrated []content.Hydrated
+	hydrated []*content.Hydrated
 	limit    int
 }
 
-func (s Service) attachThumbnails(ctx context.Context, out []plugins.Candidate, hydrated []content.Hydrated, limit int) time.Duration {
+func (s Service) attachThumbnails(ctx context.Context, out []plugins.Candidate, hydrated []*content.Hydrated, limit int) time.Duration {
 	return s.attachThumbnailsBatch(ctx, []thumbnailLeg{{out, hydrated, limit}})
 }
 

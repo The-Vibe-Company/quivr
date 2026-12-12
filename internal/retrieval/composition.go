@@ -361,23 +361,24 @@ func (sv *server) serveProfile(ctx context.Context, q Request, c plugins.Candida
 	}
 	out := make([]plugins.Candidate, len(result.Hits))
 	needLeads := c.IncludeLead && len(result.Hits) > 0 && sv.api.Speaks(plugins.FeatureRichRetrievalCandidates)
-	var outHydrated []content.Hydrated
+	var outHydrated []*content.Hydrated
 	if needLeads {
-		outHydrated = make([]content.Hydrated, len(result.Hits))
+		outHydrated = make([]*content.Hydrated, len(result.Hits))
 	}
 	if len(result.Hits) > 0 {
 		for i := range result.Hits {
 			h := &result.Hits[i]
-			out[i] = sv.candidate(h.Hydrated, h.Score, h.Explanation)
+			out[i] = sv.candidate(&h.Hydrated, h.Score, h.Explanation)
 			if needLeads {
-				outHydrated[i] = h.Hydrated
+				outHydrated[i] = &h.Hydrated
 			}
 		}
 		sv.mu.Lock()
 		sv.reserveHits(len(result.Hits))
 		for i := range result.Hits {
-			h := &result.Hits[i]
-			sv.hydrated[h.Segment.ID] = hydratedCandidate{composed: &h.Hydrated}
+			// The transcript can outlive the rest of the inner profile's results.
+			h := result.Hits[i].Hydrated
+			sv.hydrated[h.Segment.ID] = hydratedCandidate{value: &h}
 		}
 		sv.mu.Unlock()
 	}

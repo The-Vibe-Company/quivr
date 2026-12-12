@@ -21,7 +21,7 @@ type hydrationLeg struct {
 	wave        []content.Candidate
 	indices     []int // nil when this is the only active leg
 	out         []plugins.Candidate
-	attachments []content.Hydrated
+	attachments []*content.Hydrated
 	records     map[string]bool
 }
 
@@ -93,7 +93,7 @@ func hydrationWave(legs []hydrationLeg, batch int, inlineLeads bool) ([]content.
 	return combined, len(combined) < total
 }
 
-func (l *hydrationLeg) accepts(f content.Candidate, h content.Hydrated, route *Route, evaluation bool) bool {
+func (l *hydrationLeg) accepts(f content.Candidate, h *content.Hydrated, route *Route, evaluation bool) bool {
 	if l.fetched.modalityOmitted.Load() && len(l.fetched.requestedModalities) > 0 &&
 		!slices.Contains(l.fetched.requestedModalities, h.Segment.Derivation.InferredModality()) {
 		return false
@@ -127,7 +127,7 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 		l.request, l.fetched = c, fc
 		l.out = make([]plugins.Candidate, 0, capacity)
 		if (withLeads && c.IncludeLead) || (withThumbnails && c.Thumbnails > 0) {
-			l.attachments = make([]content.Hydrated, 0, capacity)
+			l.attachments = make([]*content.Hydrated, 0, capacity)
 		}
 		if c.GroupBy == plugins.GroupByRecord {
 			l.records = make(map[string]bool, capacity)
@@ -157,8 +157,8 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 				if l.indices != nil {
 					idx = l.indices[j]
 				}
-				h, ok := hydrated[idx]
-				if !ok || !l.accepts(f, h, sv.byGeneration[f.GenerationID], q.EvaluationPlugin != "") {
+				h := hydrated[idx]
+				if h == nil || !l.accepts(f, h, sv.byGeneration[f.GenerationID], q.EvaluationPlugin != "") {
 					continue
 				}
 				candidate, ok := projected[idx]
@@ -173,7 +173,7 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 				if l.attachments != nil {
 					l.attachments = append(l.attachments, h)
 				}
-				sv.chain.addVisibleCandidate(visibilityCandidate(h, q))
+				sv.chain.addVisibleCandidate(visibilityCandidate(*h, q))
 				if len(l.out) == l.request.K {
 					break
 				}
@@ -181,7 +181,7 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 		}
 	}
 	var leadOuts [][]plugins.Candidate
-	var leadHydrated [][]content.Hydrated
+	var leadHydrated [][]*content.Hydrated
 	var thumbnailLegs []thumbnailLeg
 	for i := range legs {
 		l := &legs[i]
@@ -203,7 +203,7 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 	return sv.attachRoundExtras(ctx, q, leadOuts, leadHydrated, thumbnailLegs)
 }
 
-func (sv *server) attachRoundExtras(ctx context.Context, q Request, leadOuts [][]plugins.Candidate, leadHydrated [][]content.Hydrated, thumbnailLegs []thumbnailLeg) error {
+func (sv *server) attachRoundExtras(ctx context.Context, q Request, leadOuts [][]plugins.Candidate, leadHydrated [][]*content.Hydrated, thumbnailLegs []thumbnailLeg) error {
 	switch {
 	case len(leadOuts) == 0:
 		sv.timing.Hydration += sv.s.attachThumbnailsBatch(ctx, thumbnailLegs)
@@ -245,22 +245,20 @@ func candidateKeyOf(f content.Candidate) candidateKey {
 	return candidateKey{f.SegmentID, f.GenerationID, f.VersionID, f.EvaluationPlugin, f.EvaluationSpace}
 }
 
-// A transcript references one canonical batch entry or a hit of a
-// composed profile. The source is immutable once the round publishes it.
+// A transcript owns each hit independently. Replacing a candidate can
+// release the previous result even when other hits from its round survive.
 type hydratedCandidate struct {
-	batch    map[int]content.Hydrated
-	index    int
-	composed *content.Hydrated
+	value *content.Hydrated
 	// Only the exact canonical lookup can reuse this entry. Composed hits
 	// and delegated reads leave the key unset.
 	key candidateKey
 }
 
 func (entry hydratedCandidate) hit() content.Hydrated {
-	if entry.composed != nil {
-		return *entry.composed
+	if entry.value == nil {
+		return content.Hydrated{}
 	}
-	return entry.batch[entry.index]
+	return *entry.value
 }
 
 // reserveHits sizes the transcript from the first nonempty batch. The
@@ -276,14 +274,34 @@ type segmentationKey struct {
 	evaluationPlugin, evaluationSpace       string
 }
 
-func segmentationKeyOf(h content.Hydrated, f content.Candidate) segmentationKey {
+func segmentationKeyOf(h *content.Hydrated, f content.Candidate) segmentationKey {
 	return segmentationKey{h.VersionID, h.SegmentationID, h.GenerationID, f.EvaluationPlugin, f.EvaluationSpace}
+}
+
+// cachedHydration is called with sv.mu held. A lead found in a later
+// round can enrich this result without mutating a hit another leg reads.
+func (sv *server) cachedHydration(f content.Candidate, key candidateKey, inlineLeads bool) *content.Hydrated {
+	entry, ok := sv.hydrated[f.SegmentID]
+	if !ok || entry.key != key {
+		return nil
+	}
+	h := entry.value
+	if !f.IncludeLead || !inlineLeads || h.Lead != nil || h.Segment.Derivation.Ordinal <= 0 {
+		return h
+	}
+	lead := sv.leads[segmentationKeyOf(h, f)]
+	if lead == nil {
+		return nil
+	}
+	withLead := *h
+	withLead.Lead = lead
+	return &withLead
 }
 
 // hydrationInputs omits lookups resolved by earlier rounds. Delegated
 // queries always recheck against current grants. For the common first lookup
 // there is no remapping, so both the positions and prior hits are nil.
-func (sv *server) hydrationInputs(found []content.Candidate, enforced, inlineLeads bool) (batch []content.Candidate, at []int, out map[int]content.Hydrated) {
+func (sv *server) hydrationInputs(found []content.Candidate, enforced, inlineLeads bool) (batch []content.Candidate, at []int, out map[int]*content.Hydrated) {
 	if enforced {
 		return found, nil, nil
 	}
@@ -292,18 +310,12 @@ func (sv *server) hydrationInputs(found []content.Candidate, enforced, inlineLea
 	if len(sv.hydrated) == 0 && len(sv.absent) == 0 {
 		return found, nil, nil
 	}
-	out = make(map[int]content.Hydrated, len(found))
+	out = make(map[int]*content.Hydrated, len(found))
 	for i, f := range found {
 		key := candidateKeyOf(f)
-		if entry, cached := sv.hydrated[f.SegmentID]; cached && entry.key == key {
-			h := entry.hit()
-			if f.IncludeLead && inlineLeads && h.Lead == nil && h.Segment.Derivation.Ordinal > 0 {
-				h.Lead = sv.leads[segmentationKeyOf(h, f)]
-			}
-			if !f.IncludeLead || !inlineLeads || h.Lead != nil || h.Segment.Derivation.Ordinal <= 0 {
-				out[i] = h
-				continue
-			}
+		if h := sv.cachedHydration(f, key, inlineLeads); h != nil {
+			out[i] = h
+			continue
 		}
 		if sv.absent[key] {
 			continue
@@ -317,7 +329,7 @@ func (sv *server) hydrationInputs(found []content.Candidate, enforced, inlineLea
 // hydrate reads candidates from canonical storage in one batch. Within the
 // same unrestricted profile invocation, repeated lookups reuse metadata and
 // an inline lead resolved for another passage of the same segmentation.
-func (sv *server) hydrate(ctx context.Context, found []content.Candidate) (map[int]content.Hydrated, error) {
+func (sv *server) hydrate(ctx context.Context, found []content.Candidate) (map[int]*content.Hydrated, error) {
 	_, enforced := visibility.Principals(ctx)
 	inlineLeads := sv.s.Hydrator.HydratesLeads()
 	batch, at, out := sv.hydrationInputs(found, enforced, inlineLeads)
@@ -334,7 +346,7 @@ func (sv *server) hydrate(ctx context.Context, found []content.Candidate) (map[i
 			})
 		}
 	}
-	var hydrated map[int]content.Hydrated
+	var hydrated map[int]*content.Hydrated
 	err := guard(ctx, "content.hydrate", func() (err error) {
 		hydrated, err = sv.s.Hydrator.Hydrate(ctx, sv.scope, batch)
 		return err
@@ -354,7 +366,7 @@ func (sv *server) hydrate(ctx context.Context, found []content.Candidate) (map[i
 		h, ok := hydrated[j]
 		if enforced {
 			if ok {
-				sv.hydrated[h.Segment.ID] = hydratedCandidate{batch: hydrated, index: j}
+				sv.hydrated[h.Segment.ID] = hydratedCandidate{value: h}
 			}
 			continue
 		}
@@ -381,19 +393,18 @@ func (sv *server) hydrate(ctx context.Context, found []content.Candidate) (map[i
 			sv.leads[segmentationKeyOf(h, f)] = h.Lead
 		}
 		if entry, exists := sv.hydrated[h.Segment.ID]; exists && entry.key == key && h.Lead == nil {
-			h.Lead = entry.hit().Lead
-			hydrated[j] = h
+			h.Lead = entry.value.Lead
 		}
 		if at != nil {
 			out[at[j]] = h
 		}
-		sv.hydrated[h.Segment.ID] = hydratedCandidate{batch: hydrated, index: j, key: key}
+		sv.hydrated[h.Segment.ID] = hydratedCandidate{value: h, key: key}
 	}
 	return out, nil
 }
 
 // candidate preserves the single-Part text/offset contract for older rankers.
-func (sv *server) candidate(h content.Hydrated, score float64, explanation string) plugins.Candidate {
+func (sv *server) candidate(h *content.Hydrated, score float64, explanation string) plugins.Candidate {
 	c := plugins.Candidate{SegmentID: h.Segment.ID, RecordID: h.RecordID, VersionID: h.VersionID, PartKey: h.Segment.PartKey,
 		Text: h.Segment.AnchorText(), Start: h.Segment.Start, End: h.Segment.End, Score: score, Explanation: explanation}
 	if len(h.Segment.Derivation.SourceRanges) > 0 && sv.api.Speaks(plugins.FeatureMultiPartSegments) {
@@ -464,14 +475,14 @@ func truncateRunes(s string, maxRunes int) string {
 // authorization, currentness, and routing fence.
 // It returns the hydration time spent rather than mutating sv.timing so callers
 // running in concurrent round goroutines (such as serveProfile) stay race-free.
-func (sv *server) attachLeads(ctx context.Context, q Request, out []plugins.Candidate, hydrated []content.Hydrated) (time.Duration, error) {
+func (sv *server) attachLeads(ctx context.Context, q Request, out []plugins.Candidate, hydrated []*content.Hydrated) (time.Duration, error) {
 	if len(out) == 0 || len(out) != len(hydrated) {
 		return 0, nil
 	}
-	return sv.attachLeadsBatch(ctx, q, [][]plugins.Candidate{out}, [][]content.Hydrated{hydrated})
+	return sv.attachLeadsBatch(ctx, q, [][]plugins.Candidate{out}, [][]*content.Hydrated{hydrated})
 }
 
-func (sv *server) attachLeadsBatch(ctx context.Context, q Request, outs [][]plugins.Candidate, hydrateds [][]content.Hydrated) (time.Duration, error) {
+func (sv *server) attachLeadsBatch(ctx context.Context, q Request, outs [][]plugins.Candidate, hydrateds [][]*content.Hydrated) (time.Duration, error) {
 	if len(outs) == 0 || len(outs) != len(hydrateds) {
 		return 0, nil
 	}

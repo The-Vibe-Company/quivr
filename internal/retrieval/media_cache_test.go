@@ -69,8 +69,8 @@ func TestMintThumbnailsReusesSignatureForCurrentHits(t *testing.T) {
 
 // addressedThumbnails stores n distinct JPEG thumbnails under content-addressed
 // keys, as Blobs.Put names them, and returns their image hits.
-func addressedThumbnails(reader *fakeThumbnailReader, n int) []content.Hydrated {
-	hits := make([]content.Hydrated, n)
+func addressedThumbnails(reader *fakeThumbnailReader, n int) []*content.Hydrated {
+	hits := make([]*content.Hydrated, n)
 	for i := range hits {
 		data := append(bytes.Clone(testJPEG), byte(i))
 		key := content.Hash([]byte("org")) + "/sha256/" + content.Hash(data)
@@ -124,7 +124,7 @@ func TestAttachThumbnailsNeverCachesForgedBytes(t *testing.T) {
 	s := Service{ThumbnailBytes: reader, Hydrator: content.Hydrator{BlobCache: content.NewHydrationBlobCache(content.DefaultHydrationBlobCacheBytes)}}
 	for range 2 {
 		out := make([]plugins.Candidate, 1)
-		s.attachThumbnails(context.Background(), out, []content.Hydrated{imageHit(key)}, 1)
+		s.attachThumbnails(context.Background(), out, []*content.Hydrated{imageHit(key)}, 1)
 		if out[0].Thumbnail == nil || !bytes.Equal(out[0].Thumbnail.Data, testJPEG) {
 			t.Fatalf("thumbnail = %+v, want the bytes read", out[0].Thumbnail)
 		}

@@ -205,7 +205,7 @@ func (s Service) Hydrator() Hydrator {
 }
 
 func (s Service) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidate) (map[int]Hydrated, error) {
-	return s.Hydrator().Hydrate(ctx, scope, cs)
+	return hydrate(ctx, s.Hydrator(), scope, cs, func(h Hydrated) Hydrated { return h })
 }
 
 // Hydrate rechecks candidates and reads their excerpts from canonical storage
@@ -222,12 +222,20 @@ func (s Service) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidate
 // are rechecked like blobs.
 // The result holds, at each candidate's index, its hydration, or nothing when
 // the caller may not read it or it is no longer current.
-func (s Hydrator) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidate) (map[int]Hydrated, error) {
+// Entries are individually owned so a transcript can keep any subset
+// without keeping the other candidates alive.
+func (s Hydrator) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidate) (map[int]*Hydrated, error) {
+	return hydrate(ctx, s, scope, cs, func(h Hydrated) *Hydrated { return &h })
+}
+
+// Both views use the same lookup and fences. Store each authorized hit
+// directly in the requested representation.
+func hydrate[T any](ctx context.Context, s Hydrator, scope corpus.Scope, cs []Candidate, store func(Hydrated) T) (map[int]T, error) {
 	if err := scope.Require(corpus.ActionContentHydrate); err != nil {
 		return nil, err
 	}
 	if len(cs) == 0 {
-		return map[int]Hydrated{}, nil
+		return map[int]T{}, nil
 	}
 	// Projected lead copies are read after the lookup's fence, like blobs:
 	// a lookup that asked for any must recheck before returning them.
@@ -277,7 +285,7 @@ func (s Hydrator) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidat
 	// A prefetched read may have admitted its blob to BlobCache before the
 	// excerpt pass looked it up: it was still read from canonical storage.
 	readBlobs = readBlobs || pre.readAny()
-	out := make(map[int]Hydrated, len(located))
+	out := make(map[int]T, len(located))
 	for i := range cs {
 		l, ok := located[i]
 		if !ok {
@@ -291,7 +299,7 @@ func (s Hydrator) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidat
 			}
 			l.Hydrated.Lead = lead
 		}
-		out[i] = l.Hydrated
+		out[i] = store(l.Hydrated)
 	}
 	atomicLookup := true
 	if checker, ok := s.Baseline.(HydrationAtomicityChecker); ok {
