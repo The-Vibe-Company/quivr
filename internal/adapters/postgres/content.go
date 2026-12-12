@@ -133,15 +133,19 @@ func appendEventAt(ctx context.Context, tx pgx.Tx, event eventInput) (int64, err
 	return sequence, results.Close()
 }
 
+func (group *journalGroup) addEvent(event eventInput, trace string) {
+	group.events = append(group.events, journalEvent{event, trace})
+	if event.Resource == "record" {
+		group.records[event.ResourceID] = true
+	}
+}
+
 // queueEvent appends one event and observes its Record. A trailing observation
 // of the same Record moves after the next append, which changes no canonical
 // state it reads.
 func queueEvent(ctx context.Context, batch *pgx.Batch, event eventInput) {
 	if group := journalGroupOf(ctx); group != nil {
-		group.events = append(group.events, journalEvent{event, telemetry.Encode(ctx)})
-		if event.Resource == "record" {
-			group.records[event.ResourceID] = true
-		}
+		group.addEvent(event, telemetry.Encode(ctx))
 		return
 	}
 	if event.Resource == "record" && trailingObservation(batch.QueuedQueries, event.Organization, event.ResourceID) {
