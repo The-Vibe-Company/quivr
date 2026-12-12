@@ -4,11 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/The-Vibe-Company/quivr/internal/telemetry"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/monitoring"
+	"github.com/The-Vibe-Company/quivr/internal/telemetry"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -64,18 +64,9 @@ ON CONFLICT DO NOTHING`); err != nil {
 	progressed := 0
 	for _, org := range orgs {
 		for remaining := fanOutEvents; remaining > 0; {
-			processed, paged, err := s.dispatchPrefix(ctx, org, remaining)
+			processed, err := s.dispatch(ctx, org, remaining)
 			if err != nil {
 				return progressed, err
-			}
-			if paged {
-				moved, err := s.dispatchStep(ctx, org)
-				if err != nil {
-					return progressed, err
-				}
-				if moved {
-					processed = 1
-				}
 			}
 			if processed == 0 {
 				break
@@ -85,125 +76,6 @@ ON CONFLICT DO NOTHING`); err != nil {
 		}
 	}
 	return progressed, nil
-}
-
-// dispatchStep turns one trigger event (or one page of its Subscriptions)
-// into intents and advances the checkpoint in the same transaction.
-func (s EvaluationStore) dispatchStep(ctx context.Context, org string) (bool, error) {
-	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback(ctx)
-	var position int64
-	var after string
-	if err = tx.QueryRow(ctx, `SELECT position,subscription_after FROM monitoring_checkpoints WHERE organization=$1 FOR UPDATE`, org).Scan(&position, &after); err != nil {
-		return false, err
-	}
-	// Every position at or below the committed head is committed: writers
-	// allocate positions under the journal lock held until commit.
-	var head int64
-	if err = tx.QueryRow(ctx, `SELECT `+dispatchHeadSQL("$1", "$2::bigint"), org, position).Scan(&head); err != nil {
-		return false, err
-	}
-	if head <= position {
-		return false, nil
-	}
-	var sequence int64
-	var corpusID, recordID, versionID, eventType, traceContext string
-	err = tx.QueryRow(ctx, `SELECT sequence,corpus_id,resource_id,coalesce(record_version_id,''),event_type,trace_context FROM change_events
-WHERE organization=$1 AND sequence>$2 AND sequence<=$3 AND event_type IN ('record.retrieval_ready','record.enrichment_available','record.withdrawn')
-ORDER BY sequence LIMIT 1`, org, position, head).Scan(&sequence, &corpusID, &recordID, &versionID, &eventType, &traceContext)
-	if errors.Is(err, pgx.ErrNoRows) {
-		if position == head {
-			return false, nil
-		}
-		if _, err = tx.Exec(ctx, `UPDATE monitoring_checkpoints SET position=$2,subscription_after='' WHERE organization=$1`, org, head); err != nil {
-			return false, err
-		}
-		return true, tx.Commit(ctx)
-	}
-	if err != nil {
-		return false, err
-	}
-	next, nextAfter := sequence, ""
-	// Pre-migration trigger events carry no Version and are skipped.
-	if versionID != "" || eventType == "record.withdrawn" {
-		kind := monitoring.IntentEvaluation
-		var rows pgx.Rows
-		if eventType == "record.withdrawn" {
-			// A withdrawal concerns the Subscriptions already alerted about the
-			// Record, whatever their activation or enabled state: a disabled
-			// one gets its notice committed and delivered after re-enable. No
-			// Match commits after the Tombstone, so every relevant Match
-			// precedes this event.
-			kind = monitoring.IntentWithdrawal
-			rows, err = tx.Query(ctx, `SELECT s.id,s.current_version_id,latest.record_version_id
-FROM (SELECT DISTINCT subscription_id FROM matches WHERE organization=$1 AND record_id=$2 AND position<$3 AND subscription_id>$4) alerted
-JOIN subscriptions s ON s.organization=$1 AND s.id=alerted.subscription_id
-JOIN LATERAL (SELECT m.record_version_id FROM matches m WHERE m.organization=$1 AND m.record_id=$2 AND m.subscription_id=s.id ORDER BY m.position DESC LIMIT 1) latest ON true
-ORDER BY s.id LIMIT $5`, org, recordID, sequence, after, s.page())
-		} else {
-			// A trigger is judged by the Subscription Version effective at
-			// its position: the latest one activated before it. An edit
-			// therefore applies from its commit on, and a checkpoint lagging
-			// behind it still judges earlier changes with the earlier
-			// Version. A re-enabled Subscription evaluates only triggers
-			// after its re-enable: the pause is never backfilled. Enrichment
-			// asks again only the Subscription Versions that have not decided
-			// this Record Version yet (they answered not_ready, or their
-			// intent is still pending), so a decided rule, such as one that
-			// calls a paid classifier, is not called a second time.
-			rows, err = tx.Query(ctx, `SELECT s.id,v.id,$6::text FROM subscription_corpora sc
-JOIN subscriptions s ON (s.organization,s.id)=(sc.organization,sc.subscription_id)
-JOIN LATERAL (SELECT e.id,e.saved_query_version_id FROM subscription_versions e
-  WHERE e.organization=s.organization AND e.subscription_id=s.id AND e.activation_position<$3
-  ORDER BY e.activation_position DESC LIMIT 1) v ON true
-JOIN saved_query_versions q ON (q.organization,q.id)=(s.organization,v.saved_query_version_id)
-WHERE sc.organization=$1 AND sc.corpus_id=$2 AND s.enabled AND $2=ANY(q.corpus_ids) AND coalesce(s.enabled_position,0)<$3 AND s.id>$4
-  AND NOT ($7 AND EXISTS(SELECT 1 FROM evaluation_intents d WHERE d.organization=$1 AND d.subscription_version_id=v.id AND d.record_version_id=$6
-    AND d.kind='evaluation' AND d.state='done' AND d.outcome IN `+decidedOutcomes+`))
-ORDER BY s.id LIMIT $5`, org, corpusID, sequence, after, s.page(), versionID, eventType == "record.enrichment_available")
-		}
-		if err != nil {
-			return false, err
-		}
-		type candidate struct{ subscription, version, recordVersion string }
-		page, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (candidate, error) {
-			var c candidate
-			return c, r.Scan(&c.subscription, &c.version, &c.recordVersion)
-		})
-		if err != nil {
-			return false, err
-		}
-		if len(page) > 0 {
-			subVersions := make([]string, len(page))
-			subscriptions := make([]string, len(page))
-			recordVersions := make([]string, len(page))
-			for i, c := range page {
-				subVersions[i] = c.version
-				subscriptions[i] = c.subscription
-				recordVersions[i] = c.recordVersion
-			}
-			if _, err = tx.Exec(ctx, `INSERT INTO evaluation_intents(organization,subscription_version_id,sequence,subscription_id,corpus_id,record_id,record_version_id,kind,trace_context)
-SELECT $1::text,v.subscription_version_id,$3::bigint,v.subscription_id,$5::text,$6::text,v.record_version_id,$8::text,$9::text
-FROM unnest($2::text[],$4::text[],$7::text[]) WITH ORDINALITY AS v(subscription_version_id,subscription_id,record_version_id,ordinal)
-ORDER BY v.ordinal ON CONFLICT DO NOTHING`, org, subVersions, sequence, subscriptions, corpusID, recordID, recordVersions, kind, traceContext); err != nil {
-				return false, err
-			}
-		}
-		if len(page) == s.page() {
-			// The event may have more Subscriptions: keep it and resume after this page.
-			next, nextAfter = position, page[len(page)-1].subscription
-		}
-	}
-	if _, err = tx.Exec(ctx, `UPDATE monitoring_checkpoints SET position=$2,subscription_after=$3 WHERE organization=$1`, org, next, nextAfter); err != nil {
-		return false, err
-	}
-	if err = observeQueueStateRecords(ctx, tx, []string{org}, []string{recordID}); err != nil {
-		return false, err
-	}
-	return true, tx.Commit(ctx)
 }
 
 // decidedOutcomes are the outcomes of an intent that decided its Record

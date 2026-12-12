@@ -336,17 +336,27 @@ func batchPositionsSQL(count string) string {
  UNION ALL SELECT 0,xid,true FROM writer)`
 }
 
-// subscriptionBoundarySQL includes the current edit even when its older
-// Version would still be eligible. NULL legacy fields mean the old boundary.
+// State changes count independently of the current Version's activation.
+// NULL legacy fields mean the old boundary.
+func subscriptionStatePositionsSQL(alias string) string {
+	return `COALESCE(` + alias + `.enabled_position,0),COALESCE(` + alias + `.disabled_position,0),
+ COALESCE(` + alias + `.deleted_position,0)`
+}
+
 func subscriptionBoundarySQL(alias string) string {
-	return `GREATEST(COALESCE(` + alias + `.enabled_position,0),COALESCE(` + alias + `.disabled_position,0),
- COALESCE(` + alias + `.deleted_position,0),COALESCE((SELECT activation_position FROM subscription_versions cv
+	return `GREATEST(` + subscriptionStatePositionsSQL(alias) + `,COALESCE((SELECT activation_position FROM subscription_versions cv
  WHERE (cv.organization,cv.id)=(` + alias + `.organization,` + alias + `.current_version_id)),0))`
 }
 
+// Unlike the point checks above, dispatch checks every Subscription. A
+// separate EXISTS lets PostgreSQL hash pending activations once for large
+// organizations and still use point lookups for small ones.
 func pendingSubscriptionsSQL(org string) string {
-	return `EXISTS(SELECT FROM subscriptions s WHERE s.organization=` + org + ` AND ` +
-		subscriptionBoundarySQL("s") + `>` + journalHeadSQL(org) + `)`
+	head := journalHeadSQL(org)
+	return `EXISTS(SELECT FROM subscriptions s WHERE s.organization=` + org + ` AND
+ (GREATEST(` + subscriptionStatePositionsSQL("s") + `)>` + head + `
+ OR EXISTS(SELECT FROM subscription_versions cv WHERE cv.organization=` + org + `
+ AND cv.id=s.current_version_id AND cv.activation_position>` + head + `)))`
 }
 
 // Dispatch pauses while a canonical Subscription edit is ahead of the safe

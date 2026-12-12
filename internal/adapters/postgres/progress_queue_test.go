@@ -4,6 +4,9 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // A progress writer that reads the journal mode first to mark a revision and
@@ -34,6 +37,23 @@ func TestProgressHoldsJournalModeThroughQueueObservation(t *testing.T) {
 	go func() {
 		done <- (EmbeddingStore{Pool: pool}).EnrichmentProgress(ctx, "progress", "version", "running", "")
 	}()
+	CheckQueueWriterMode(t, ctx, pool, hold, done)
+	if err = hold.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err = pool.QueryRow(ctx, `SELECT t.pending FROM queue_backlog_totals t JOIN queue_backlog_documents d ON d.queue=t.queue
+ WHERE t.stripe=`+stripe+` AND t.queue='live' AND d.organization='progress' AND d.record_id='record' AND d.document_id='version'`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("running version missing from live backlog: %d, %v", count, err)
+	}
+}
+
+// CheckQueueWriterMode waits for a writer to reach a queue row held by
+// this test and checks that a journal switch cannot split its observations.
+func CheckQueueWriterMode(t *testing.T, ctx context.Context, pool *pgxpool.Pool, hold pgx.Tx, done <-chan error) {
+	t.Helper()
 	for {
 		var blocked bool
 		if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM pg_stat_activity
@@ -45,25 +65,15 @@ func TestProgressHoldsJournalModeThroughQueueObservation(t *testing.T) {
 		}
 		select {
 		case err := <-done:
-			t.Fatalf("progress finished before observing the live stripe: %v", err)
+			t.Fatalf("writer finished before observing the queue: %v", err)
 		default:
 		}
 	}
 	var canSwitch bool
-	if err = hold.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, journalModeLock).Scan(&canSwitch); err != nil {
+	if err := hold.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, journalModeLock).Scan(&canSwitch); err != nil {
 		t.Fatal(err)
 	}
 	if canSwitch {
-		t.Error("journal mode could change between the queue revision and aggregate update")
-	}
-	if err = hold.Rollback(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err = <-done; err != nil {
-		t.Fatal(err)
-	}
-	if err = pool.QueryRow(ctx, `SELECT t.pending FROM queue_backlog_totals t JOIN queue_backlog_documents d ON d.queue=t.queue
- WHERE t.stripe=`+stripe+` AND t.queue='live' AND d.organization='progress' AND d.record_id='record' AND d.document_id='version'`).Scan(&count); err != nil || count != 1 {
-		t.Fatalf("running version missing from live backlog: %d, %v", count, err)
+		t.Error("journal mode could change while a writer was observing the queue")
 	}
 }

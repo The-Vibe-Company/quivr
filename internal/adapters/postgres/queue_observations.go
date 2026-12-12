@@ -186,6 +186,12 @@ func observeQueueStateRecords(ctx context.Context, tx pgx.Tx, organizations, rec
 	if err := tx.QueryRow(ctx, `SELECT `+parallelJournalSQL).Scan(&parallel); err != nil {
 		return err
 	}
+	return observeQueueStateInMode(ctx, tx, organizations, records, parallel)
+}
+
+// The caller reads the journal mode after taking the mode lock, or from
+// the same maintenance snapshot used for its observations.
+func observeQueueStateInMode(ctx context.Context, tx pgx.Tx, organizations, records []string, parallel bool) error {
 	if parallel {
 		return reconcileParallelQueueKeys(ctx, tx, organizations, records)
 	}
