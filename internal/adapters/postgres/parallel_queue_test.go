@@ -487,8 +487,8 @@ type fakeParallelQueueRows struct {
 	idx  int
 }
 
-func (r *fakeParallelQueueRows) Close()        {}
-func (r *fakeParallelQueueRows) Err() error    { return nil }
+func (r *fakeParallelQueueRows) Close()     {}
+func (r *fakeParallelQueueRows) Err() error { return nil }
 func (r *fakeParallelQueueRows) Next() bool {
 	if r.idx >= len(r.rows) {
 		return false
@@ -531,13 +531,13 @@ func (r *fakeParallelQueueBatchResults) Close() error {
 
 type fakeParallelQueueTx struct {
 	pgx.Tx
-	ops            []recordedParallelQueueOp
-	dirtyRows      [][]any
-	metricKeyRows  [][]any
-	batchErrAt     int // 1-based batch index to fail on Close; 0 = never fail
-	batchErr       error
-	batchCount     int
-	batchResults   []*fakeParallelQueueBatchResults
+	ops           []recordedParallelQueueOp
+	dirtyRows     [][]any
+	metricKeyRows [][]any
+	batchErrAt    int // 1-based batch index to fail on Close; 0 = never fail
+	batchErr      error
+	batchCount    int
+	batchResults  []*fakeParallelQueueBatchResults
 }
 
 func (tx *fakeParallelQueueTx) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
