@@ -2,10 +2,11 @@ package httpapi
 
 import (
 	"bytes"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"strings"
+
+	"github.com/The-Vibe-Company/quivr/internal/jsonscan"
 )
 
 const maxJSONNestingDepth = 10000
@@ -36,35 +37,6 @@ func (s *jsonScanner) skipWS() {
 	s.pos = i
 }
 
-const byteLanes uint64 = 0x0101010101010101
-
-// hasZeroByte detects a zero byte in a word. Subtracting one sets its high
-// bit. A borrow can affect a neighbour only if a zero was already present.
-func hasZeroByte(w uint64) bool {
-	return (w-byteLanes)&^w&(0x80*byteLanes) != 0
-}
-
-// plainStringPrefix skips bytes that need no JSON handling. UTF-8 was
-// validated on admission. A control byte has its top three bits clear.
-// XOR turns quotes and backslashes into zeroes for the same test.
-func plainStringPrefix(b []byte) int {
-	i := 0
-	for len(b)-i >= 8 {
-		w := binary.LittleEndian.Uint64(b[i:])
-		if hasZeroByte(w&(0xe0*byteLanes)) || hasZeroByte(w^('"'*byteLanes)) || hasZeroByte(w^('\\'*byteLanes)) {
-			break
-		}
-		i += 8
-	}
-	for i < len(b) && b[i] >= ' ' && b[i] != '"' && b[i] != '\\' {
-		i++
-	}
-	return i
-}
-
-// Each non-Unicode JSON escape maps to one nonzero byte.
-var simpleEscape = [256]byte{'"': '"', '\\': '\\', '/': '/', 'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t'}
-
 // scanString scans a JSON string starting at s.pos (which must be '"').
 // It returns raw content slice (excluding quotes), whether any escape sequence
 // was present, and error.
@@ -77,7 +49,7 @@ func (s *jsonScanner) scanString() (raw []byte, escaped bool, err error) {
 	i++
 	start := i
 	for {
-		i += plainStringPrefix(d[i:])
+		i += jsonscan.PlainPrefix(d[i:])
 		if i >= len(d) {
 			return nil, false, errMalformedJSON
 		}
@@ -91,7 +63,7 @@ func (s *jsonScanner) scanString() (raw []byte, escaped bool, err error) {
 		escaped = true
 		i++
 		switch {
-		case simpleEscape[d[i]] != 0:
+		case jsonscan.SimpleEscape(d[i]) != 0:
 			i++
 		case d[i] == 'u':
 			if i+4 >= len(d) {
@@ -147,7 +119,7 @@ func unescapeString(quoted []byte) (string, error) {
 			return out.String(), nil
 		}
 		out.Write(raw[:i])
-		out.WriteByte(simpleEscape[raw[i+1]])
+		out.WriteByte(jsonscan.SimpleEscape(raw[i+1]))
 		raw = raw[i+2:]
 	}
 }
@@ -281,45 +253,10 @@ func (s *jsonScanner) skipValue() error {
 }
 
 func (s *jsonScanner) skipNumber() error {
-	d := s.data
-	i := s.pos
-	if i < len(d) && d[i] == '-' {
-		i++
-	}
-	if i >= len(d) {
+	n := jsonscan.NumberLen(s.data[s.pos:])
+	if n == 0 {
 		return errMalformedJSON
 	}
-	if d[i] == '0' {
-		i++
-	} else if d[i] >= '1' && d[i] <= '9' {
-		i++
-		for i < len(d) && d[i] >= '0' && d[i] <= '9' {
-			i++
-		}
-	} else {
-		return errMalformedJSON
-	}
-	if i < len(d) && d[i] == '.' {
-		i++
-		if i >= len(d) || d[i] < '0' || d[i] > '9' {
-			return errMalformedJSON
-		}
-		for i < len(d) && d[i] >= '0' && d[i] <= '9' {
-			i++
-		}
-	}
-	if i < len(d) && (d[i] == 'e' || d[i] == 'E') {
-		i++
-		if i < len(d) && (d[i] == '+' || d[i] == '-') {
-			i++
-		}
-		if i >= len(d) || d[i] < '0' || d[i] > '9' {
-			return errMalformedJSON
-		}
-		for i < len(d) && d[i] >= '0' && d[i] <= '9' {
-			i++
-		}
-	}
-	s.pos = i
+	s.pos += n
 	return nil
 }

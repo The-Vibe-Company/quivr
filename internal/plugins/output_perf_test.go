@@ -315,16 +315,6 @@ func TestDeclaredExtensionsValidatePinned(t *testing.T) {
 	if pure, _ := jsonSafeObject(map[string]any{"a": []any{1.0, "x", nil, true, map[string]any{}, json.Number("1")}}); !pure {
 		t.Fatal("decoded JSON values must take the direct path")
 	}
-	for _, s := range []string{"0", "-0", "1.5", "1e9", "1E-9", "-12.5e+3"} {
-		if !validJSONNumber(s) || !json.Valid([]byte(s)) {
-			t.Fatalf("%q should be a JSON number", s)
-		}
-	}
-	for _, s := range []string{"", "-", "01", "1.", ".5", "1e", "1e+", "+1", "1 ", "NaN", "0x1"} {
-		if validJSONNumber(s) {
-			t.Fatalf("%q should not be a JSON number", s)
-		}
-	}
 }
 
 // The validator check itself does not allocate for decoded JSON data.

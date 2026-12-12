@@ -7,6 +7,8 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 	"unsafe"
+
+	"github.com/The-Vibe-Company/quivr/internal/jsonscan"
 )
 
 // Streaming typed GraphQL response decoder backed by pooled read buffers.
@@ -178,20 +180,13 @@ func (s *jsonStream) readStringBytes() ([]byte, error) {
 	// Fast path: unescaped string contained completely inside the current buffer.
 	start := s.pos
 	buf := s.buf[:s.end]
-	for i := start; i < len(buf); i++ {
-		c := buf[i]
-		if c == '"' {
-			s.pos = i + 1
-			return buf[start:i], nil
-		}
-		if c == '\\' || c < 0x20 {
-			s.scratch = append(s.scratch[:0], buf[start:i]...)
-			s.pos = i
-			return s.readStringSlow()
-		}
+	i := start + jsonscan.PlainPrefix(buf[start:])
+	if i < s.end && buf[i] == '"' {
+		s.pos = i + 1
+		return buf[start:i], nil
 	}
-	s.scratch = append(s.scratch[:0], buf[start:]...)
-	s.pos = s.end
+	s.scratch = append(s.scratch[:0], buf[start:i]...)
+	s.pos = i
 	return s.readStringSlow()
 }
 
@@ -200,20 +195,9 @@ func (s *jsonStream) readStringSlow() ([]byte, error) {
 		if s.pos == s.end && !s.fill() {
 			return nil, s.eofErr()
 		}
-		buf := s.buf[:s.end]
-		i := s.pos
-		for i < len(buf) && buf[i] >= 0x20 && buf[i] != '"' && buf[i] != '\\' {
-			i++
-		}
-		if i > s.pos {
-			s.scratch = append(s.scratch, buf[s.pos:i]...)
-		}
-		s.pos = i
-		if i == s.end {
-			continue
-		}
+		start := s.pos
 		s.pos++
-		switch buf[i] {
+		switch s.buf[start] {
 		case '"':
 			return s.scratch, nil
 		case '\\':
@@ -221,7 +205,7 @@ func (s *jsonStream) readStringSlow() ([]byte, error) {
 			if err != nil {
 				return nil, err
 			}
-			if b := decodedEscape[esc]; b != 0 {
+			if b := jsonscan.SimpleEscape(esc); b != 0 {
 				s.scratch = append(s.scratch, b)
 			} else if esc == 'u' {
 				if err := s.appendUnicodeEscape(); err != nil {
@@ -231,7 +215,11 @@ func (s *jsonStream) readStringSlow() ([]byte, error) {
 				return nil, errors.New(errInvalidJSONSyntax)
 			}
 		default:
-			return nil, errors.New(errInvalidJSONSyntax)
+			if s.buf[start] < 0x20 {
+				return nil, errors.New(errInvalidJSONSyntax)
+			}
+			s.pos += jsonscan.PlainPrefix(s.buf[s.pos:s.end])
+			s.scratch = append(s.scratch, s.buf[start:s.pos]...)
 		}
 	}
 }
@@ -259,7 +247,7 @@ func (s *jsonStream) appendUnicodeEscape() error {
 		}
 		if esc != 'u' {
 			s.scratch = utf8.AppendRune(s.scratch, utf8.RuneError)
-			b := decodedEscape[esc]
+			b := jsonscan.SimpleEscape(esc)
 			if b == 0 {
 				return errors.New(errInvalidJSONSyntax)
 			}
@@ -281,100 +269,43 @@ func (s *jsonStream) appendUnicodeEscape() error {
 	return nil
 }
 
-// A zero entry is never a valid single-byte JSON escape.
-var decodedEscape = [256]byte{
-	'"': '"', '\\': '\\', '/': '/', 'b': '\b',
-	'f': '\f', 'n': '\n', 'r': '\r', 't': '\t',
-}
-
 func (s *jsonStream) skipString() error {
 	if err := s.expectByte('"'); err != nil {
 		return err
 	}
 	for {
-		buf := s.buf[:s.end]
-		for i := s.pos; i < len(buf); i++ {
-			c := buf[i]
-			if c == '"' {
-				s.pos = i + 1
-				return nil
+		if s.pos == s.end && !s.fill() {
+			return s.eofErr()
+		}
+		s.pos += jsonscan.PlainPrefix(s.buf[s.pos:s.end])
+		if s.pos == s.end {
+			continue
+		}
+		c := s.buf[s.pos]
+		s.pos++
+		switch c {
+		case '"':
+			return nil
+		case '\\':
+			esc, err := s.nextByte()
+			if err != nil {
+				return err
 			}
-			if c < 0x20 {
-				return errors.New(errInvalidJSONSyntax)
-			}
-			if c == '\\' {
-				s.pos = i + 1
-				esc, err := s.nextByte()
-				if err != nil {
+			if esc == 'u' {
+				if _, err := parseHex4(s); err != nil {
 					return err
 				}
-				if esc == 'u' {
-					if _, err := parseHex4(s); err != nil {
-						return err
-					}
-				} else if decodedEscape[esc] == 0 {
-					return errors.New(errInvalidJSONSyntax)
-				}
-				buf = s.buf[:s.end]
-				i = s.pos - 1
+			} else if jsonscan.SimpleEscape(esc) == 0 {
+				return errors.New(errInvalidJSONSyntax)
 			}
-		}
-		if !s.fill() {
-			return s.eofErr()
+		default:
+			return errors.New(errInvalidJSONSyntax)
 		}
 	}
 }
 
 func isNumberChar(c byte) bool {
 	return (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E'
-}
-
-// validJSONNumber reports whether b conforms strictly to RFC 8259 Section 6:
-// number = [ "-" ] ( "0" / ( [1-9] *[0-9] ) ) [ "." 1*[0-9] ] [ ( "e" / "E" ) [ "+" / "-" ] 1*[0-9] ]
-func validJSONNumber(b []byte) bool {
-	n := len(b)
-	if n == 0 {
-		return false
-	}
-	i := 0
-	if b[i] == '-' {
-		i++
-		if i == n {
-			return false
-		}
-	}
-	if b[i] == '0' {
-		i++
-	} else if b[i] >= '1' && b[i] <= '9' {
-		i++
-		for i < n && b[i] >= '0' && b[i] <= '9' {
-			i++
-		}
-	} else {
-		return false
-	}
-	if i < n && b[i] == '.' {
-		i++
-		if i == n || b[i] < '0' || b[i] > '9' {
-			return false
-		}
-		for i < n && b[i] >= '0' && b[i] <= '9' {
-			i++
-		}
-	}
-	if i < n && (b[i] == 'e' || b[i] == 'E') {
-		i++
-		if i < n && (b[i] == '+' || b[i] == '-') {
-			i++
-		}
-		if i == n || b[i] < '0' || b[i] > '9' {
-			return false
-		}
-		for i < n && b[i] >= '0' && b[i] <= '9' {
-			i++
-		}
-	}
-	return i == n
 }
 
 func (s *jsonStream) readNumberBytes() ([]byte, error) {
@@ -394,7 +325,7 @@ func (s *jsonStream) readNumberBytes() ([]byte, error) {
 	if i < len(buf) {
 		s.pos = i
 		raw := buf[start:i]
-		if !validJSONNumber(raw) {
+		if !jsonscan.ValidNumber(raw) {
 			return nil, errors.New(errInvalidJSONSyntax)
 		}
 		return raw, nil
@@ -406,7 +337,7 @@ func (s *jsonStream) readNumberBytes() ([]byte, error) {
 			if s.err != nil {
 				return nil, s.err
 			}
-			if !validJSONNumber(s.scratch) {
+			if !jsonscan.ValidNumber(s.scratch) {
 				return nil, errors.New(errInvalidJSONSyntax)
 			}
 			return s.scratch, nil
@@ -419,7 +350,7 @@ func (s *jsonStream) readNumberBytes() ([]byte, error) {
 		s.scratch = append(s.scratch, buf[:i]...)
 		s.pos = i
 		if i < len(buf) {
-			if !validJSONNumber(s.scratch) {
+			if !jsonscan.ValidNumber(s.scratch) {
 				return nil, errors.New(errInvalidJSONSyntax)
 			}
 			return s.scratch, nil
