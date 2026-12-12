@@ -1,7 +1,5 @@
 package postgres
 
-import "github.com/jackc/pgx/v5"
-
 // Queue memberships are derived from the affected Records after their canonical
 // writes. Separate statements take a fresh snapshot after observation/counter
 // locks; the existing journal batch supplies both arguments and deduplicates work.
@@ -15,7 +13,7 @@ import "github.com/jackc/pgx/v5"
 // Read pending receipts once per organization. Before the first ANALYZE the
 // planner can choose the pending-time index. Keeping the route filter above
 // OFFSET 0 avoids a second index that only bounds the organization.
-var queueRecordObservationSQL = []string{
+var queueBacklogLocksSQL = []string{
 	`INSERT INTO queue_backlog_totals(stripe,queue)
 	 SELECT DISTINCT (hashtextextended(o,0)&63)::integer AS stripe,q
 	 FROM unnest($1::text[],$2::text[]) orgs(o,r) CROSS JOIN (VALUES('live'),('bulk')) queues(q)
@@ -25,7 +23,10 @@ var queueRecordObservationSQL = []string{
 	 WHERE stripe IN (SELECT DISTINCT (hashtextextended(o,0)&63)::integer FROM unnest($1::text[],$2::text[]) orgs(o,r))
 	 AND NOT ` + parallelJournalSQL + `
 	 ORDER BY stripe,queue FOR UPDATE`,
-	`WITH keys AS MATERIALIZED (SELECT DISTINCT o AS organization,r AS record_id FROM unnest($1::text[],$2::text[]) k(o,r) WHERE NOT ` + parallelJournalSQL + `),
+}
+
+// The reconciliation statement needs a new snapshot after the stripe locks.
+const reconcileQueueBacklogSQL = `WITH keys AS MATERIALIZED (SELECT DISTINCT o AS organization,r AS record_id FROM unnest($1::text[],$2::text[]) k(o,r) WHERE NOT ` + parallelJournalSQL + `),
  eligible AS MATERIALIZED (
   SELECT k.*,r.current_version_id FROM keys k JOIN LATERAL (
    SELECT organization,id,withdrawn,current_version_id FROM records
@@ -139,14 +140,4 @@ var queueRecordObservationSQL = []string{
   WHERE (d.record_id,d.admitted_at,d.ingestion,d.ready_at,d.ready)
    IS DISTINCT FROM (EXCLUDED.record_id,EXCLUDED.admitted_at,EXCLUDED.ingestion,EXCLUDED.ready_at,EXCLUDED.ready)
   RETURNING document_id
- ) SELECT 1`,
-}
-
-func queueRecordAggregateObservations(batch *pgx.Batch, organizations, records []string, force bool) {
-	for _, sql := range queueRecordObservationSQL {
-		if force {
-			sql = forceParallelQueueSQL(sql)
-		}
-		batch.Queue(sql, organizations, records)
-	}
-}
+ ) SELECT 1`

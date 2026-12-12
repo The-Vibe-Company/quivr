@@ -306,7 +306,7 @@ func updatePinnedVersion(ctx context.Context, pool *pgxpool.Pool, org, id, updat
 		}
 		if parallel && group == nil {
 			// The reconciler applies the aggregates from this durable revision.
-			queueRecordCanonicalObservations(finish, []string{org}, []string{*record}, false)
+			queueRecordStatements(finish, producerCanonicalSQL, []string{org}, []string{*record})
 		} else {
 			observeRecordInBatch(ctx, finish, org, *record)
 		}

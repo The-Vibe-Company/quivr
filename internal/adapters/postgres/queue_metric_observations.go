@@ -134,12 +134,12 @@ const applyQueueMetricItemsSQL = `
    IS DISTINCT FROM (EXCLUDED.record_id,EXCLUDED.admitted_at,EXCLUDED.erroring)`
 
 // queueRecordMetricObservationSQL maintains ingestion and evaluation metrics
-// for the Records already fenced by queueRecordObservationSQL. Every statement
+// for the Records already fenced by queueBacklogLocksSQL. Every statement
 // takes the same organization and record arrays so it can be appended to that
 // existing pgx batch without a round trip. The source reads are limited to
 // pending rows for those Records; prior metric memberships are reached through
 // queue_metric_items.record_id and are included so terminal rows are removed.
-// See queueRecordObservationSQL for the ordered key bounds.
+// See reconcileQueueBacklogSQL for the ordered key bounds.
 const queueRecordMetricTargetsSQL = `SELECT DISTINCT organization,record_id
  FROM unnest($1::text[],$2::text[]) keys(organization,record_id)`
 
@@ -236,15 +236,6 @@ const markParallelQueueMetricKeysSQL = `WITH keys AS MATERIALIZED (` + queueMetr
  revision=parallel_queue_observations.revision+1,changed_at=EXCLUDED.changed_at,
  dirty_since=CASE WHEN parallel_queue_observations.revision=parallel_queue_observations.applied_revision
  THEN EXCLUDED.dirty_since ELSE parallel_queue_observations.dirty_since END`
-
-func queueRecordMetricObservations(batch *pgx.Batch, organizations, records []string, force bool) {
-	for _, sql := range queueRecordMetricObservationSQL {
-		if force {
-			sql = forceParallelQueueSQL(sql)
-		}
-		batch.Queue(sql, organizations, records)
-	}
-}
 
 // observeQueueMetricKeys maintains metric membership for one committed batch
 // of canonical source mutations. It is deliberately a batched sequence of

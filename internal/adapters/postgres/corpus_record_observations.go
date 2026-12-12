@@ -15,7 +15,7 @@ var legacyQueueObservationKeysSQL = strings.Replace(queueObservationKeysSQL,
 // Aggregate writes follow the same table/key order in every batch. The before
 // snapshot supplies the former keys without persisting them on the ledger.
 // Its ctid is used only inside this statement on the already locked rows.
-// See queueRecordObservationSQL for the ordered key bounds.
+// See reconcileQueueBacklogSQL for the ordered key bounds.
 // Pass only emptied bucket keys to the following statements. The setting
 // is transaction-local and overwritten by every invocation in the batch.
 // Deletes need a new snapshot to see the upserts that emptied the buckets.
@@ -124,7 +124,5 @@ var corpusRecordObservationSQL = []string{
 }
 
 func queueCorpusRecordObservations(batch *pgx.Batch, organizations, records []string) {
-	for _, sql := range corpusRecordObservationSQL {
-		batch.Queue(sql, organizations, records)
-	}
+	queueRecordStatements(batch, corpusRecordObservationSQL, organizations, records)
 }

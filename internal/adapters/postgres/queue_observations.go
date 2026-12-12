@@ -2,10 +2,10 @@ package postgres
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
-
 	"github.com/jackc/pgx/v5"
 )
 
@@ -64,7 +64,6 @@ WHERE (SELECT count(*) FROM purged)>=0 AND q.ctid=o.tid
  AND (q.organization,q.record_id)=(o.organization,o.record_id)
  AND (q.version_id,q.desired_version_id,q.gone,q.pending)
  IS DISTINCT FROM (o.version_id,o.desired_version_id,o.gone,o.enriching AND NOT o.gone)`,
-	markObservedRecordsSQL,
 }
 
 // markParallelQueueRecordsSQL records a durable, Record-scoped revision. The
@@ -88,53 +87,43 @@ const markObservedAndParallelQueueRecordsSQL = `WITH rebuild_dirty AS (` + markR
  parallel AS (` + markParallelQueueRecordsSQL + ` RETURNING 1)
  SELECT 1`
 
-// recordObservationSQL is retained as the complete two-argument observation
-// suffix for queueEvent's trailing-observation coalescing. Parallel aggregate
-// statements become no-ops through their mode predicates; the reconciler uses
-// forceParallelQueueSQL when it owns the aggregate stripes.
-var recordObservationSQL = func() []string {
-	observations := make([]string, len(queueRecordCanonicalObservationSQL))
-	copy(observations, queueRecordCanonicalObservationSQL)
-	for i, sql := range observations {
-		if sql == markObservedRecordsSQL {
-			observations[i] = markObservedAndParallelQueueRecordsSQL
+// Canonical writers hold the routing fence and mark rebuilds. Maintenance
+// only refreshes routing. Both take the backlog locks before the statement
+// that reads the counters, so that statement gets a fresh snapshot.
+var (
+	producerCanonicalSQL = append(slices.Clone(queueRecordCanonicalObservationSQL), markObservedAndParallelQueueRecordsSQL)
+	routingCanonicalSQL  = append(slices.Clone(queueRecordCanonicalObservationSQL), markRoutingRecordsSQL)
+	recordTotalsSQL      = append([]string{reconcileQueueBacklogSQL}, queueRecordMetricObservationSQL...)
+	producerAggregateSQL = func() []string {
+		statements := slices.Clone(recordTotalsSQL)
+		for _, sql := range corpusRecordObservationSQL {
+			statements = append(statements, strings.ReplaceAll(sql, queueObservationKeysSQL, legacyQueueObservationKeysSQL))
 		}
-	}
-	observations = append(observations, queueRecordObservationSQL...)
-	observations = append(observations, queueRecordMetricObservationSQL...)
-	for _, sql := range corpusRecordObservationSQL {
-		observations = append(observations, strings.ReplaceAll(sql, queueObservationKeysSQL, legacyQueueObservationKeysSQL))
-	}
-	return observations
-}()
+		return statements
+	}()
+
+	// Keep the full producer suffix for queueEvent's observation coalescing.
+	recordObservationSQL      = slices.Concat(producerCanonicalSQL, queueBacklogLocksSQL, producerAggregateSQL)
+	recordStateObservationSQL = slices.Concat(routingCanonicalSQL, queueBacklogLocksSQL, recordTotalsSQL, corpusRecordObservationSQL)
+)
 
 func forceParallelQueueSQL(sql string) string {
 	sql = strings.ReplaceAll(sql, "NOT "+parallelJournalSQL, "TRUE")
 	return strings.ReplaceAll(sql, "NOT mode.parallel", "TRUE")
 }
 
-func queueRecordObservations(batch *pgx.Batch, organizations, records []string) {
-	for _, sql := range recordObservationSQL {
+func queueRecordStatements(batch *pgx.Batch, statements, organizations, records []string) {
+	for _, sql := range statements {
 		batch.Queue(sql, organizations, records)
 	}
 }
 
-func queueRecordCanonicalObservations(batch *pgx.Batch, organizations, records []string, routingOnly bool) {
-	for _, sql := range queueRecordCanonicalObservationSQL {
-		if routingOnly && sql == markObservedRecordsSQL {
-			sql = markRoutingRecordsSQL
-		} else if !routingOnly && sql == markObservedRecordsSQL {
-			sql = markObservedAndParallelQueueRecordsSQL
-		}
-		batch.Queue(sql, organizations, records)
-	}
+func queueRecordObservations(batch *pgx.Batch, organizations, records []string) {
+	queueRecordStatements(batch, recordObservationSQL, organizations, records)
 }
 
 func queueRecordStateObservations(batch *pgx.Batch, organizations, records []string) {
-	queueRecordCanonicalObservations(batch, organizations, records, true)
-	queueRecordAggregateObservations(batch, organizations, records, false)
-	queueRecordMetricObservations(batch, organizations, records, false)
-	queueCorpusRecordObservations(batch, organizations, records)
+	queueRecordStatements(batch, recordStateObservationSQL, organizations, records)
 }
 
 func observeQueueRecords(ctx context.Context, tx pgx.Tx, organizations, records []string) error {
