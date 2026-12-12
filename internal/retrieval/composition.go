@@ -252,7 +252,7 @@ func (c *searchChain) record(frames []*profileSpend, u *plugins.SearchUsage) err
 	return nil
 }
 
-func (sv *server) serveProfile(ctx context.Context, q Request, c plugins.CandidateRequest) ([]plugins.Candidate, *Result, Phases, error) {
+func (sv *server) serveProfile(ctx context.Context, parent Request, c plugins.CandidateRequest) ([]plugins.Candidate, *Result, Phases, error) {
 	if len(sv.frames) >= plugins.MaxProfileDepth || c.Profile == nil || !sv.s.Ranker.Manifest().RequiresProfile(c.Profile.Name) {
 		return nil, nil, Phases{}, fmt.Errorf("%w: %s or depth exceeds %d", ErrPluginInvalid, plugins.CodePluginDependency, plugins.MaxProfileDepth)
 	}
@@ -267,11 +267,7 @@ func (sv *server) serveProfile(ctx context.Context, q Request, c plugins.Candida
 			return nil, nil, Phases{}, fmt.Errorf("%w: profile cycle", ErrPluginInvalid)
 		}
 	}
-	origQuery := q.Query
-	origMode := q.Mode
-	origLimit := q.Limit
-	origNamespaces := q.SourceNamespaces
-	origModalities := q.Modalities
+	q := parent
 	q.Profile, q.Limit = local, c.Profile.Limit
 	if c.Profile.Query != "" {
 		// A composed profile asked with a query text searches by text.
@@ -280,32 +276,8 @@ func (sv *server) serveProfile(ctx context.Context, q Request, c plugins.Candida
 	if c.Profile.Mode != "" {
 		q.Mode = c.Profile.Mode
 	}
-	if c.Filter != nil && len(c.Filter.SourceNamespaces) > 0 {
-		q.SourceNamespaces = c.Filter.SourceNamespaces
-	}
-	if len(q.SourceNamespaces) > 0 {
-		for _, route := range sv.routes {
-			if !route.Generation.SourceNamespaceProjected {
-				return nil, nil, Phases{}, ErrSourceFilterUnavailable
-			}
-		}
-	}
-	if c.Filter != nil && len(c.Filter.Modalities) > 0 {
-		if !validModalities(c.Filter.Modalities) {
-			return nil, nil, Phases{}, fmt.Errorf("%w: invalid modality filter", ErrPluginInvalid)
-		}
-		q.Modalities = c.Filter.Modalities
-	}
-	origRegions, origExcluded := q.RegionLabels, q.ExcludeRegionLabels
-	if c.Filter != nil && (len(c.Filter.RegionLabels) > 0 || len(c.Filter.ExcludeRegionLabels) > 0) {
-		q.RegionLabels, q.ExcludeRegionLabels = c.Filter.RegionLabels, c.Filter.ExcludeRegionLabels
-	}
-	if len(q.Modalities) > 0 {
-		for _, route := range sv.routes {
-			if !route.Generation.ModalityProjected {
-				return nil, nil, Phases{}, ErrModalityFilterUnavailable
-			}
-		}
+	if err := q.applyCandidateFilter(c.Filter, sv.routes); err != nil {
+		return nil, nil, Phases{}, err
 	}
 	deadline, ok := ctx.Deadline()
 	now := time.Now()
@@ -337,57 +309,73 @@ func (sv *server) serveProfile(ctx context.Context, q Request, c plugins.Candida
 	if err != nil {
 		return nil, nil, phases, err
 	}
-	var fallback *Result
-	if len(sv.frames) == 1 && sv.canFallback &&
-		(c.Profile.Query == "" || c.Profile.Query == origQuery) &&
-		(c.Profile.Mode == "" || c.Profile.Mode == origMode || c.Profile.Mode == "hybrid") &&
-		c.Profile.Limit >= origLimit &&
-		(c.Filter == nil ||
-			(len(c.Filter.SourceNamespaces) == 0 || slices.Equal(c.Filter.SourceNamespaces, origNamespaces)) &&
-				(len(c.Filter.Modalities) == 0 || slices.Equal(c.Filter.Modalities, origModalities)) &&
-				slices.Equal(q.RegionLabels, origRegions) && slices.Equal(q.ExcludeRegionLabels, origExcluded)) {
-		if defaultRanker, defaultLocal, hasDefault := sv.s.resolveProfile(DefaultProfile); hasDefault && local == defaultLocal {
-			dm := defaultRanker.Manifest()
-			if m.ID == dm.ID && m.Version == dm.Version {
-				saved := result
-				saved.Hits = slices.Clone(result.Hits)
-				fallback = &saved
-			}
-		}
-	}
-	out := make([]plugins.Candidate, len(result.Hits))
-	needLeads := c.IncludeLead && len(result.Hits) > 0 && sv.api.Speaks(plugins.FeatureRichRetrievalCandidates)
-	var outHydrated []*content.Hydrated
-	if needLeads {
-		outHydrated = make([]*content.Hydrated, len(result.Hits))
-	}
-	if len(result.Hits) > 0 {
-		for i := range result.Hits {
-			h := &result.Hits[i]
-			out[i] = sv.candidate(&h.Hydrated, h.Score, h.Explanation)
-			if needLeads {
-				outHydrated[i] = &h.Hydrated
-			}
-		}
-		sv.mu.Lock()
-		sv.reserveHits(len(result.Hits))
-		for i := range result.Hits {
-			// The transcript can outlive the rest of the inner profile's results.
-			h := result.Hits[i].Hydrated
-			sv.hydrated[h.Segment.ID] = hydratedCandidate{value: &h}
-		}
-		sv.mu.Unlock()
-	}
-	if needLeads {
-		// Use innerCtx so lead lookup/hydration stays inside the inner budget
-		// and preserves profileReturnMargin for the outer ranker to finish its round.
-		leadDur, err := sv.attachLeads(innerCtx, q, out, outHydrated)
-		phases.Hydration += leadDur
-		if err != nil {
-			return nil, nil, phases, err
-		}
+	fallback := sv.profileFallback(&parent, &q, m, result)
+	// Keep lead lookup within the inner deadline and preserve the return
+	// margin for the outer ranker to finish its round.
+	out, elapsed, err := sv.profileCandidates(innerCtx, q, result.Hits, c.IncludeLead)
+	phases.Hydration += elapsed
+	if err != nil {
+		return nil, nil, phases, err
 	}
 	return out, fallback, phases, nil
+}
+
+// Only the pinned default answering the whole original query can stand
+// in for an outer reranker. Narrowed filters or a smaller limit would
+// silently discard eligible candidates.
+func (sv *server) profileFallback(parent, child *Request, m *plugins.Manifest, result Result) *Result {
+	if len(sv.frames) != 1 || !sv.canFallback ||
+		child.Query != parent.Query || child.QueryBlobID != parent.QueryBlobID ||
+		(child.Mode != parent.Mode && child.Mode != "hybrid") ||
+		child.Limit < parent.Limit ||
+		!slices.Equal(child.SourceNamespaces, parent.SourceNamespaces) ||
+		!slices.Equal(child.Modalities, parent.Modalities) ||
+		!slices.Equal(child.RegionLabels, parent.RegionLabels) ||
+		!slices.Equal(child.ExcludeRegionLabels, parent.ExcludeRegionLabels) {
+		return nil
+	}
+	ranker, local, ok := sv.s.resolveProfile(DefaultProfile)
+	if !ok || child.Profile != local {
+		return nil
+	}
+	def := ranker.Manifest()
+	if m.ID != def.ID || m.Version != def.Version {
+		return nil
+	}
+	saved := result
+	saved.Hits = slices.Clone(result.Hits)
+	return &saved
+}
+
+func (sv *server) profileCandidates(ctx context.Context, q Request, hits []Hit, includeLead bool) ([]plugins.Candidate, time.Duration, error) {
+	out := make([]plugins.Candidate, len(hits))
+	if len(hits) == 0 {
+		return out, 0, nil
+	}
+	var hydrated []*content.Hydrated
+	if includeLead && sv.api.Speaks(plugins.FeatureRichRetrievalCandidates) {
+		hydrated = make([]*content.Hydrated, len(hits))
+	}
+	for i := range hits {
+		h := &hits[i]
+		out[i] = sv.candidate(&h.Hydrated, h.Score, h.Explanation)
+		if hydrated != nil {
+			hydrated[i] = &h.Hydrated
+		}
+	}
+	sv.mu.Lock()
+	sv.reserveHits(len(hits))
+	for i := range hits {
+		// The transcript can outlive the rest of the inner profile's results.
+		h := hits[i].Hydrated
+		sv.hydrated[h.Segment.ID] = hydratedCandidate{value: &h}
+	}
+	sv.mu.Unlock()
+	if hydrated == nil {
+		return out, 0, nil
+	}
+	elapsed, err := sv.attachLeads(ctx, q, out, hydrated)
+	return out, elapsed, err
 }
 
 // scoreOnlyRanker projects the inner round at the transport boundary. The

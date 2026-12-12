@@ -95,15 +95,15 @@ type keywordLeg struct {
 // startKeywordFallback starts the keyword request that the vector request pq
 // sends, in its place, to the fallback routes, sharing it within the search
 // through keywordLookup.
-func (sv *server) startKeywordFallback(ctx context.Context, k int, pq Request, fallback []Route) *keywordLeg {
+func (sv *server) startKeywordFallback(ctx context.Context, pq Request, fallback []Route) *keywordLeg {
 	kwCtx, cancel := context.WithCancel(ctx)
 	kw := &keywordLeg{cancel: cancel, done: make(chan struct{})}
 	keywords := pq
 	keywords.Mode, keywords.Space, keywords.Vector, keywords.Pending, keywords.Hybrid = "lexical", "", nil, nil, nil
-	keywords.K = fetchFor(k, fallback, keywords.Field)
-	keywords.CorpusIDs = nil
-	for _, route := range fallback {
-		keywords.CorpusIDs = append(keywords.CorpusIDs, route.CorpusID)
+	keywords.K = fetchFor(pq.Limit, fallback, keywords.Field)
+	keywords.CorpusIDs = make([]string, len(fallback))
+	for i := range fallback {
+		keywords.CorpusIDs[i] = fallback[i].CorpusID
 	}
 	key, err := json.Marshal(keywords)
 	if err != nil {
@@ -133,10 +133,16 @@ func (sv *server) startKeywordFallback(ctx context.Context, k int, pq Request, f
 	return kw
 }
 
-// wait returns the keyword candidates once the request ended.
-func (kw *keywordLeg) wait() ([]content.Candidate, error) {
+// wait joins the keyword lookup and reports only the time it added
+// beyond the concurrent primary index query. A shared lookup is timed
+// by the leg that issued it.
+func (kw *keywordLeg) wait(primaryDone time.Time) ([]content.Candidate, time.Duration, error) {
 	<-kw.done
-	return kw.res, kw.err
+	from := kw.searchStart
+	if primaryDone.After(from) {
+		from = primaryDone
+	}
+	return kw.res, max(0, kw.searchDone.Sub(from)), kw.err
 }
 
 // stop cancels a keyword request whose answer is no longer needed and waits

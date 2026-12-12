@@ -29,20 +29,29 @@ func (fc *fetchedCandidates) finishPending(start time.Time) {
 	fc.phases.IndexQuery = min(fc.phases.IndexQuery, remaining)
 }
 
-// fetchCandidates runs one non-profile candidate request through query
-// encoding and the projection, returning deduplicated index candidates in best-
-// first order without mutating sv.timing or sv.chain.
-func (sv *server) fetchCandidates(ctx context.Context, q Request, c plugins.CandidateRequest) (*fetchedCandidates, error) {
-	fc := &fetchedCandidates{}
+// A primitive inherits the search scope. Its vector space may split the
+// routes between the primary index query and a lexical fallback.
+type candidatePlan struct {
+	query            Request
+	routes, fallback []Route
+}
+
+func (sv *server) planCandidate(q Request, c plugins.CandidateRequest) (candidatePlan, error) {
 	text := c.QueryText
 	if text != "" {
 		normalized, err := normalizeQuery(text)
 		if err != nil {
-			return fc, ErrUnsupported
+			return candidatePlan{}, ErrUnsupported
 		}
 		text = normalized
 	}
-	pq := Request{EvaluationPlugin: q.EvaluationPlugin, Query: text, CorpusIDs: q.CorpusIDs, SourceNamespaces: q.SourceNamespaces, Modalities: q.Modalities, Metadata: q.Metadata, RecordIDs: q.RecordIDs, VersionIDs: q.VersionIDs, GroupBy: c.GroupBy, IncludeLead: c.IncludeLead, Space: c.Space, Field: c.EffectiveField(), Limit: c.K}
+	pq := Request{
+		EvaluationPlugin: q.EvaluationPlugin, Query: text, CorpusIDs: q.CorpusIDs,
+		SourceNamespaces: q.SourceNamespaces, Modalities: q.Modalities,
+		RegionLabels: q.RegionLabels, ExcludeRegionLabels: q.ExcludeRegionLabels,
+		Metadata: q.Metadata, RecordIDs: q.RecordIDs, VersionIDs: q.VersionIDs,
+		GroupBy: c.GroupBy, IncludeLead: c.IncludeLead, Space: c.Space, Field: c.EffectiveField(), Limit: c.K,
+	}
 	switch c.Primitive {
 	case plugins.PrimitiveBM25:
 		pq.Mode, pq.Space = "lexical", ""
@@ -55,159 +64,69 @@ func (sv *server) fetchCandidates(ctx context.Context, q Request, c plugins.Cand
 	if m := c.KeywordMatch; m != nil && pq.Mode != "semantic" {
 		pq.KeywordMatch = &KeywordMatch{Operator: m.Operator, MinimumOrTokensMatch: m.MinimumOrTokensMatch}
 	}
-	pq.RegionLabels, pq.ExcludeRegionLabels = q.RegionLabels, q.ExcludeRegionLabels
-	if c.Filter != nil && (len(c.Filter.RegionLabels) > 0 || len(c.Filter.ExcludeRegionLabels) > 0) {
-		pq.RegionLabels, pq.ExcludeRegionLabels = c.Filter.RegionLabels, c.Filter.ExcludeRegionLabels
-	}
 	routes := sv.routes
 	var fallback []Route
 	if q.Mode == "hybrid" && q.EvaluationPlugin == "" && pq.Mode != "lexical" && sv.s.Registry != nil {
 		routes, fallback = sv.routesForSpace(c.Space, pq.Mode == "hybrid")
 	}
 	pq.K = fetchFor(c.K, routes, pq.Field)
-	if c.Filter != nil && len(c.Filter.SourceNamespaces) > 0 {
-		pq.SourceNamespaces = c.Filter.SourceNamespaces
-		for _, r := range routes {
-			if !r.Generation.SourceNamespaceProjected {
-				return fc, ErrSourceFilterUnavailable
-			}
-		}
-		for _, r := range fallback {
-			if !r.Generation.SourceNamespaceProjected {
-				return fc, ErrSourceFilterUnavailable
-			}
-		}
+	if err := pq.applyCandidateFilter(c.Filter, routes, fallback); err != nil {
+		return candidatePlan{}, err
 	}
-	if c.Filter != nil && len(c.Filter.Modalities) > 0 {
-		if !validModalities(c.Filter.Modalities) {
-			return fc, fmt.Errorf("%w: invalid modality filter", ErrPluginInvalid)
-		}
-		pq.Modalities = c.Filter.Modalities
-		// Validate modality projection only against routes this candidate leg
-		// will actually query: a space-scoped visual leg must not fail because
-		// a text-only Corpus in the same search lacks that space and predates
-		// modality projection.
-		for _, r := range routes {
-			if !r.Generation.ModalityProjected {
-				return fc, ErrModalityFilterUnavailable
-			}
-		}
-		for _, r := range fallback {
-			if !r.Generation.ModalityProjected {
-				return fc, ErrModalityFilterUnavailable
-			}
-		}
+	return candidatePlan{query: pq, routes: routes, fallback: fallback}, nil
+}
+
+// The outer search already checked its own filters. Validate overrides
+// against the routes this primitive or composed profile will actually query.
+// A visual query can omit a text-only Corpus that lacks its vector space.
+func (q *Request) applyCandidateFilter(filter *plugins.CandidateFilter, groups ...[]Route) error {
+	if filter == nil {
+		return nil
 	}
-	fc.requestedModalities = pq.Modalities
-	if len(pq.Modalities) > 0 {
+	if len(filter.SourceNamespaces) > 0 {
+		for _, routes := range groups {
+			for i := range routes {
+				if !routes[i].Generation.SourceNamespaceProjected {
+					return ErrSourceFilterUnavailable
+				}
+			}
+		}
+		q.SourceNamespaces = filter.SourceNamespaces
+	}
+	if len(filter.Modalities) > 0 {
+		if !validModalities(filter.Modalities) {
+			return fmt.Errorf("%w: invalid modality filter", ErrPluginInvalid)
+		}
+		for _, routes := range groups {
+			for i := range routes {
+				if !routes[i].Generation.ModalityProjected {
+					return ErrModalityFilterUnavailable
+				}
+			}
+		}
+		q.Modalities = filter.Modalities
+	}
+	if len(filter.RegionLabels) > 0 || len(filter.ExcludeRegionLabels) > 0 {
+		q.RegionLabels, q.ExcludeRegionLabels = filter.RegionLabels, filter.ExcludeRegionLabels
+	}
+	return nil
+}
+
+// fetchCandidates owns its result, including phase times. The caller
+// merges these into the search chain only after all requests have joined.
+func (sv *server) fetchCandidates(ctx context.Context, q Request, c plugins.CandidateRequest) (*fetchedCandidates, error) {
+	fc := &fetchedCandidates{}
+	plan, err := sv.planCandidate(q, c)
+	if err != nil {
+		return fc, err
+	}
+	fc.requestedModalities = plan.query.Modalities
+	if len(fc.requestedModalities) > 0 {
 		ctx = WithModalityOmissionTracker(ctx, &fc.modalityOmitted)
 	}
-	// enc is the query encoding running beside the search, when the
-	// projection accepts a pending vector; searchCtx ends if it fails.
-	var enc *pendingEncode
-	searchCtx := ctx
-	if pq.Mode != "lexical" && len(routes) > 0 {
-		if c.Vector != nil {
-			pq.Vector = plugins.Float32s(c.Vector)
-		} else {
-			encode := func(ctx context.Context) ([]float32, time.Duration, error) {
-				if c.QueryBlobID != "" {
-					// The session admits only the search's own query Blob, which
-					// Search verified before the first round.
-					return sv.encodeImage(ctx, c.Space, c.QueryBlobID)
-				}
-				return sv.encode(ctx, c.Space, text, queryTargets(c.Filter))
-			}
-			if pending, ok := sv.s.Projection.(PendingVectorProjection); ok && pending.AcceptsPendingVector() {
-				// The projection starts its keyword leg and its visibility
-				// reads while the encoder runs, and waits for the vector only
-				// where it queries the vector index.
-				var cancelSearch context.CancelFunc
-				searchCtx, cancelSearch = context.WithCancel(ctx)
-				defer cancelSearch()
-				defer fc.finishPending(time.Now())
-				enc = startEncode(ctx, encode, cancelSearch)
-				defer enc.stop()
-				pq.Pending = enc.vector
-			} else {
-				vector, elapsed, err := encode(ctx)
-				fc.phases.QueryEncoding += elapsed
-				if err != nil {
-					return fc, err
-				}
-				pq.Vector = vector
-			}
-		}
-	}
-	if fusion, ok := sv.s.Projection.(RouteRankFusion); ok && len(fallback) > 0 {
-		pq.RankAcrossRoutes = fusion.UsesRouteRankFusion(sv.routes)
-	}
-	searchIn := func(ctx context.Context, routes []Route, request Request) (found []content.Candidate, err error) {
-		phase := time.Now()
-		defer func() { fc.phases.IndexQuery += time.Since(phase) }()
-		err = guard(ctx, "projection.search", func() (err error) {
-			found, err = sv.s.Projection.Search(ctx, routes, sv.scope, request)
-			return err
-		})
-		return found, err
-	}
-	// The keyword fallback of the Corpora that do not serve the leg's space
-	// does not depend on the vector search: it runs beside it, so a mixed
-	// multi-Corpus search waits for the slower of the two instead of their
-	// sum. Its errors keep their precedence: an encoder or vector failure is
-	// returned first and stops the keyword request.
-	var kw *keywordLeg
-	if len(fallback) > 0 {
-		kw = sv.startKeywordFallback(ctx, c.K, pq, fallback)
-		defer kw.stop()
-	}
-	found := []content.Candidate{}
-	vectorDone := time.Now()
-	if len(routes) > 0 {
-		var err error
-		found, err = searchIn(searchCtx, routes, pq)
-		vectorDone = time.Now()
-		if enc != nil {
-			// The encoder's own failure is the error, as when it ran first;
-			// a search that failed first stops the encoder and waits for it.
-			if err != nil {
-				enc.stop()
-			}
-			<-enc.finished
-			fc.phases.QueryEncoding += enc.elapsed
-			if enc.failed {
-				return fc, enc.err
-			}
-		}
-		if err != nil {
-			return fc, unavailable(err)
-		}
-		if q.EvaluationPlugin == "" && pq.Mode != "lexical" {
-			fc.vectorRoutes = routes
-		}
-	}
-	if kw != nil {
-		more, err := kw.wait()
-		// Only the part of the keyword request that outlasted the vector
-		// search adds to the leg's index time.
-		if !kw.searchDone.IsZero() {
-			from := vectorDone
-			if kw.searchStart.After(from) {
-				from = kw.searchStart
-			}
-			fc.phases.IndexQuery += max(0, kw.searchDone.Sub(from))
-		}
-		if err != nil {
-			return fc, err
-		}
-		if !pq.RankAcrossRoutes {
-			found, more = NormalizeCandidateRanks(found), NormalizeCandidateRanks(more)
-		}
-		found = append(found, more...)
-		fc.fallbackRoutes = fallback
-		slices.SortStableFunc(found, func(a, b content.Candidate) int {
-			return cmp.Or(cmp.Compare(b.Score, a.Score), cmp.Compare(a.SegmentID, b.SegmentID))
-		})
+	found, err := fc.search(ctx, sv, plan, c)
+	if err != nil {
+		return fc, err
 	}
 	// Keep the first object of each segment: the index returns the best first.
 	seen := make(map[string]bool, len(found))
@@ -221,6 +140,114 @@ func (sv *server) fetchCandidates(ctx context.Context, q Request, c plugins.Cand
 		fc.unique = append(fc.unique, f)
 	}
 	return fc, nil
+}
+
+func (fc *fetchedCandidates) queryProjection(ctx context.Context, sv *server, routes []Route, q Request) (found []content.Candidate, err error) {
+	start := time.Now()
+	err = guard(ctx, "projection.search", func() (err error) {
+		found, err = sv.s.Projection.Search(ctx, routes, sv.scope, q)
+		return err
+	})
+	fc.phases.IndexQuery += time.Since(start)
+	return found, err
+}
+
+func (fc *fetchedCandidates) search(ctx context.Context, sv *server, plan candidatePlan, c plugins.CandidateRequest) ([]content.Candidate, error) {
+	pq := &plan.query
+	if pq.Mode == "lexical" || len(plan.routes) == 0 {
+		return fc.queryIndex(ctx, ctx, sv, &plan, nil)
+	}
+	if c.Vector != nil {
+		pq.Vector = plugins.Float32s(c.Vector)
+		return fc.queryIndex(ctx, ctx, sv, &plan, nil)
+	}
+	space, blobID, filter, text := c.Space, c.QueryBlobID, c.Filter, pq.Query
+	encode := func(ctx context.Context) ([]float32, time.Duration, error) {
+		if blobID != "" {
+			// The session admits only the search's verified query Blob.
+			return sv.encodeImage(ctx, space, blobID)
+		}
+		return sv.encode(ctx, space, text, queryTargets(filter))
+	}
+	if pending, ok := sv.s.Projection.(PendingVectorProjection); ok && pending.AcceptsPendingVector() {
+		// An encoder failure stops the projection waiting for its vector.
+		// The keyword fallback inherits the original request's context.
+		searchCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		defer fc.finishPending(time.Now())
+		enc := startEncode(ctx, encode, cancel)
+		defer enc.stop()
+		pq.Pending = enc.vector
+		return fc.queryIndex(ctx, searchCtx, sv, &plan, enc)
+	}
+	vector, elapsed, err := encode(ctx)
+	fc.phases.QueryEncoding += elapsed
+	if err != nil {
+		return nil, err
+	}
+	pq.Vector = vector
+	return fc.queryIndex(ctx, ctx, sv, &plan, nil)
+}
+
+// Query the served space and its independent lexical fallback in parallel.
+// Encoder and primary index errors retain precedence over fallback errors.
+func (fc *fetchedCandidates) queryIndex(ctx, searchCtx context.Context, sv *server, plan *candidatePlan, enc *pendingEncode) ([]content.Candidate, error) {
+	pq := &plan.query
+	var kw *keywordLeg
+	if len(plan.fallback) > 0 {
+		if fusion, ok := sv.s.Projection.(RouteRankFusion); ok {
+			pq.RankAcrossRoutes = fusion.UsesRouteRankFusion(sv.routes)
+		}
+		kw = sv.startKeywordFallback(ctx, *pq, plan.fallback)
+		defer kw.stop()
+	}
+	var found []content.Candidate
+	var primaryDone time.Time
+	if len(plan.routes) > 0 {
+		var err error
+		found, err = fc.queryProjection(searchCtx, sv, plan.routes, *pq)
+		if kw != nil {
+			primaryDone = time.Now()
+		}
+		if enc != nil {
+			// If the projection failed first, stop the encoder and join it.
+			if err != nil {
+				enc.stop()
+			}
+			<-enc.finished
+			fc.phases.QueryEncoding += enc.elapsed
+			if enc.failed {
+				return nil, enc.err
+			}
+		}
+		if err != nil {
+			return nil, unavailable(err)
+		}
+		if pq.EvaluationPlugin == "" && pq.Mode != "lexical" {
+			fc.vectorRoutes = plan.routes
+		}
+	}
+	if kw == nil {
+		return found, nil
+	}
+	more, elapsed, err := kw.wait(primaryDone)
+	fc.phases.IndexQuery += elapsed
+	if err != nil {
+		return nil, err
+	}
+	fc.fallbackRoutes = plan.fallback
+	return mergeFallback(found, more, pq.RankAcrossRoutes), nil
+}
+
+func mergeFallback(found, more []content.Candidate, rankAcrossRoutes bool) []content.Candidate {
+	if !rankAcrossRoutes {
+		found, more = NormalizeCandidateRanks(found), NormalizeCandidateRanks(more)
+	}
+	found = append(found, more...)
+	slices.SortStableFunc(found, func(a, b content.Candidate) int {
+		return cmp.Or(cmp.Compare(b.Score, a.Score), cmp.Compare(a.SegmentID, b.SegmentID))
+	})
+	return found
 }
 
 // fetch is how many projected objects serving k candidates asks a legacy
