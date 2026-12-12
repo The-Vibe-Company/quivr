@@ -11,6 +11,10 @@ import "github.com/jackc/pgx/v5"
 // whole organization for every key. Equal BETWEEN bounds retain the key
 // order for multi-row reads. When a unique-key lookup has only a lower
 // bound, LIMIT 1 needs an exact join so an absent key cannot match a neighbor.
+//
+// Read pending receipts once per organization. Before the first ANALYZE the
+// planner can choose the pending-time index. Keeping the route filter above
+// OFFSET 0 avoids a second index that only bounds the organization.
 var queueRecordObservationSQL = []string{
 	`INSERT INTO queue_backlog_totals(stripe,queue)
 	 SELECT DISTINCT (hashtextextended(o,0)&63)::integer AS stripe,q
@@ -32,12 +36,12 @@ var queueRecordObservationSQL = []string{
  -- A receipt can predate its revision. An ingestion or enrichment job
  -- on a Version requires the matching revision. Resolve that slot once.
  in_flight AS (
-  SELECT k.organization,k.record_id,rc.slot,rc.version_id,rc.id AS receipt_id,rc.work_queue,rc.accepted_at,true AS ingestion
-  FROM eligible k JOIN LATERAL (
-   SELECT id,slot,version_id,work_queue,accepted_at FROM ingestion_receipts
-   WHERE organization=k.organization AND record_id BETWEEN k.record_id AND k.record_id
-   AND route_family='ingestion' AND state='pending' ORDER BY record_id OFFSET 0
-  ) rc ON true
+  SELECT rc.organization,rc.record_id,rc.slot,rc.version_id,rc.id AS receipt_id,rc.work_queue,rc.accepted_at,true AS ingestion
+  FROM (SELECT organization,array_agg(record_id) AS ids FROM eligible GROUP BY organization) k
+  JOIN LATERAL (
+   SELECT organization,record_id,id,slot,version_id,work_queue,accepted_at,route_family FROM ingestion_receipts
+   WHERE organization=k.organization AND record_id=ANY(k.ids) AND state='pending' OFFSET 0
+  ) rc ON rc.route_family='ingestion'
   UNION ALL
   SELECT k.organization,k.record_id,v.slot,v.id,NULL,rc.work_queue,rc.accepted_at,NOT v.baseline_ready
   FROM eligible k JOIN LATERAL (

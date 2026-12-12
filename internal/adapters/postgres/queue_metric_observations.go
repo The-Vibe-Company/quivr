@@ -167,12 +167,10 @@ var queueRecordMetricObservationSQL = []string{
  desired AS MATERIALIZED (
   SELECT 'ingestion'::text AS source,r.organization,r.id AS work_id,0::bigint AS sequence,
     r.record_id,r.accepted_at AS admitted_at,false AS erroring
-  FROM targets k
+  FROM (SELECT organization,array_agg(record_id) AS ids FROM targets GROUP BY organization) k
   JOIN LATERAL (
-   SELECT organization,id,record_id,accepted_at
-   FROM ingestion_receipts
-   WHERE organization=k.organization AND record_id=k.record_id AND state='pending'
-   OFFSET 0
+   SELECT organization,id,record_id,accepted_at FROM ingestion_receipts
+   WHERE organization=k.organization AND record_id=ANY(k.ids) AND state='pending' OFFSET 0
   ) r ON true
   UNION ALL
   SELECT 'evaluation'::text AS source,i.organization,i.subscription_version_id AS work_id,i.sequence,
@@ -194,18 +192,20 @@ var queueRecordMetricObservationSQL = []string{
     AND record_id BETWEEN k.record_id AND k.record_id ORDER BY source,record_id OFFSET 0
   ) i ON true
  ),
+ unmatched AS MATERIALIZED (
+  SELECT k.source,k.organization,k.work_id,k.sequence FROM desired k
+  WHERE NOT EXISTS (SELECT FROM by_record p
+   WHERE (p.source,p.organization,p.work_id,p.sequence)=(k.source,k.organization,k.work_id,k.sequence))
+ ),
  old AS MATERIALIZED (
   SELECT tid AS ctid,source,organization,work_id,sequence,erroring FROM by_record
   UNION ALL
   SELECT i.ctid,i.source,i.organization,i.work_id,i.sequence,i.erroring
-  FROM desired k JOIN LATERAL (
+  FROM unmatched k JOIN LATERAL (
    SELECT ctid,source,organization,work_id,sequence,erroring FROM queue_metric_items
-   WHERE (source,organization)=(k.source,k.organization)
-    AND (work_id,sequence) BETWEEN (k.work_id,k.sequence) AND (k.work_id,k.sequence)
-   ORDER BY work_id,sequence LIMIT 1
-  ) i ON true
-  WHERE NOT EXISTS (SELECT FROM by_record p
-   WHERE (p.source,p.organization,p.work_id,p.sequence)=(k.source,k.organization,k.work_id,k.sequence))
+   WHERE (source,organization,work_id,sequence)>=(k.source,k.organization,k.work_id,k.sequence)
+   ORDER BY source,organization,work_id,sequence LIMIT 1
+  ) i ON (i.source,i.organization,i.work_id,i.sequence)=(k.source,k.organization,k.work_id,k.sequence)
  ),` + applyQueueMetricItemsSQL,
 }
 
