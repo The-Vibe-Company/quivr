@@ -39,7 +39,8 @@ class NativeCampaign(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         cls.addClassCleanup(directory.cleanup)
         cls.repository = pathlib.Path(directory.name) / 'repository'
-        subprocess.run(['git', 'clone', '--quiet', '--local', str(search_campaign.ROOT), str(cls.repository)], check=True)
+        # Let Git fall back to copying when temporary storage is on another filesystem.
+        subprocess.run(['git', 'clone', '--quiet', str(search_campaign.ROOT), str(cls.repository)], check=True)
         # Exercise the legacy Cohere confirmation path against a historical
         # deployment contract. Current deployments refuse Cohere promotion.
         shutil.copyfile(search_campaign.ROOT / 'scripts/eval/testdata/legacy_core_entrypoint.py',
