@@ -117,6 +117,26 @@ func TestPersonsFilterRequiresEveryStoredVersionToBeProjected(t *testing.T) {
 	if err := search("metadata.persons"); !errors.Is(err, retrieval.ErrMetadataFilterUnavailable) {
 		t.Fatalf("generation holding a Version without persons: %v, want metadata_filter_unavailable", err)
 	}
+	// Batching must not let a later route or source failure mask the
+	// missing projection, or probe a generation after a failed route.
+	routing.spaceRouting["b"] = content.Generation{ID: "unsupported"}
+	q := retrieval.Request{Query: "lanterne", Mode: "lexical", CorpusIDs: []string{"a", "b"},
+		Metadata: []corpus.MetadataFilter{{Field: corpus.PersonsField, AnyOf: []any{"x"}}}}
+	routing.reads = nil
+	if _, err := s.Search(t.Context(), searchScope, q); !errors.Is(err, retrieval.ErrMetadataFilterUnavailable) {
+		t.Errorf("incomplete before unsupported: %v", err)
+	}
+	q.CorpusIDs = []string{"b", "a"}
+	if _, err := s.Search(t.Context(), searchScope, q); !errors.Is(err, retrieval.ErrUnsupported) {
+		t.Errorf("unsupported before incomplete: %v", err)
+	}
+	if len(routing.reads) != 1 || !slices.Equal(routing.reads[0], []string{"gen"}) {
+		t.Errorf("coverage before the first failed route: %v", routing.reads)
+	}
+	q.CorpusIDs, q.SourceNamespaces = []string{"a"}, []string{"library"}
+	if _, err := s.Search(t.Context(), searchScope, q); !errors.Is(err, retrieval.ErrMetadataFilterUnavailable) {
+		t.Errorf("incomplete before missing source projection: %v", err)
+	}
 	if err := search("metadata.language"); err != nil {
 		t.Fatalf("another field on the same generation: %v", err)
 	}

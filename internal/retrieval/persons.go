@@ -34,6 +34,11 @@ func (s Service) checkPersons(ctx context.Context, org string, generations []str
 	if !complete {
 		return ErrMetadataFilterUnavailable
 	}
+	// A failed route selection checks only the preceding catalog entries.
+	// The external index must never be consulted for a partial selection.
+	if len(routes) == 0 {
+		return nil
+	}
 	if coverage, ok := s.Projection.(PersonsObjectCoverage); ok {
 		if err := coverage.CheckPersonsObjects(ctx, org, routes); err != nil {
 			return unavailable(err)

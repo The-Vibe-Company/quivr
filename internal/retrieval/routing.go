@@ -78,54 +78,62 @@ func (s Service) authorizeAndRoute(ctx context.Context, scope corpus.Scope, q Re
 	return reads, err
 }
 
-// selectRoutes checks the active generations in request order. Only corpora
-// missing a requested metadata field may be excluded from a successful search.
-func (reads *routingReads) selectRoutes(q Request, started time.Time, out *Result) ([]Route, error) {
+// selectRoutes checks generations in request order. On an error no route
+// may be searched, but the catalog still has to answer for each generation
+// that reached the person filter before the failure.
+func (reads *routingReads) selectRoutes(q Request, started time.Time, out *Result) ([]Route, []string, error) {
 	routes := make([]Route, 0, len(q.CorpusIDs))
 	fields := corpus.FieldNames(q.Metadata)
+	var persons []string
+	if corpus.FiltersPersons(q.Metadata) {
+		persons = make([]string, 0, len(q.CorpusIDs))
+	}
 	served := ""
 	for i, id := range q.CorpusIDs {
 		g, err := reads.generations[i], reads.errs[i]
 		if err != nil {
 			out.Usage = routingUsage(started)
-			return nil, unavailable(err)
+			return nil, persons, unavailable(err)
 		}
 		if g.ProfileVersion != ProfileVersion {
-			return nil, ErrUnsupported
+			return nil, persons, ErrUnsupported
 		}
 		if len(q.RecordIDs) > 0 && !g.ItemKeywordsProjected {
-			return nil, ErrMetadataFilterUnavailable
+			return nil, persons, ErrMetadataFilterUnavailable
 		}
 		if len(q.Metadata) > 0 {
 			_, missing, resolveErr := corpus.ResolveFilters(q.Metadata, g.Fields)
 			if resolveErr != nil {
-				return nil, resolveErr
+				return nil, persons, resolveErr
 			}
 			if len(missing) > 0 {
 				out.ExcludedCorpora = append(out.ExcludedCorpora, corpus.CorpusExclusion{CorpusID: id, Fields: missing})
 				continue
 			}
 			if !g.ProjectsFilter(fields...) {
-				return nil, ErrMetadataFilterUnavailable
+				return nil, persons, ErrMetadataFilterUnavailable
+			}
+			if persons != nil {
+				persons = append(persons, g.ID)
 			}
 		}
 		// Objects of an older generation carry no Source Namespace, so a
 		// filter would silently drop them: refuse instead.
 		if len(q.SourceNamespaces) > 0 && !g.SourceNamespaceProjected {
-			return nil, ErrSourceFilterUnavailable
+			return nil, persons, ErrSourceFilterUnavailable
 		}
 		// Likewise objects of a generation before modalities carry none.
 		if len(q.Modalities) > 0 && !g.ModalityProjected {
-			return nil, ErrModalityFilterUnavailable
+			return nil, persons, ErrModalityFilterUnavailable
 		}
 		// One query ranks every Corpus in one space.
 		if q.Mode == "semantic" && q.EvaluationPlugin == "" && served != "" && g.SpaceID != served {
-			return nil, ErrUnsupported
+			return nil, persons, ErrUnsupported
 		}
 		served = g.SpaceID
 		routes = append(routes, Route{CorpusID: id, Generation: g})
 	}
-	return routes, nil
+	return routes, persons, nil
 }
 
 func routingUsage(started time.Time) *Usage {

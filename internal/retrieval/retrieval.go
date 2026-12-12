@@ -437,9 +437,16 @@ func (s Service) Search(ctx context.Context, scope corpus.Scope, q Request) (Res
 		}
 		return out, err
 	}
-	routes, err := reads.selectRoutes(q, started, &out)
-	if err != nil {
-		return out, err
+	routes, personGenerations, routeErr := reads.selectRoutes(q, started, &out)
+	if len(personGenerations) > 0 {
+		if err := s.checkPersons(ctx, scope.Organization, personGenerations, routes); err != nil {
+			// A later routing error and its timing cannot mask this refusal.
+			out.Usage = nil
+			return out, err
+		}
+	}
+	if routeErr != nil {
+		return out, routeErr
 	}
 	if len(routes) == 0 {
 		return s.noRoutes(q, started, out)
@@ -456,16 +463,6 @@ func (s Service) Search(ctx context.Context, scope corpus.Scope, q Request) (Res
 	chain := &searchChain{}
 	if _, enforced := visibility.Principals(ctx); enforced {
 		chain.visibleCandidates = make(map[content.Candidate]struct{})
-	}
-	var personGenerations []string
-	if corpus.FiltersPersons(q.Metadata) {
-		personGenerations = make([]string, len(routes))
-		for i, route := range routes {
-			personGenerations[i] = route.Generation.ID
-		}
-		if err := s.checkPersons(ctx, scope.Organization, personGenerations, routes); err != nil {
-			return out, err
-		}
 	}
 	run := profileRun{
 		service: s, scope: scope, query: q, routes: routes, result: out, started: started, chain: chain,

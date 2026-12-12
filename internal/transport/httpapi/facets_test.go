@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -269,8 +270,10 @@ func TestFacetCapacityAndDeadline(t *testing.T) {
 // timedRouting is a routing store whose every read costs one storage round
 // trip of fake synctest time; a Corpus in panics reads panic.
 type timedRouting struct {
-	rtt    time.Duration
-	panics string
+	rtt        time.Duration
+	panics     string
+	incomplete bool
+	checked    []string
 }
 
 func (timedRouting) Authorize(context.Context, corpus.Scope, []string) error { return nil }
@@ -279,46 +282,64 @@ func (r timedRouting) Generation(_ context.Context, _, id string) (content.Gener
 	if id == r.panics {
 		panic("routing store bug")
 	}
-	return content.Generation{ID: "g_" + id, MetadataProjected: true}, nil
+	return content.Generation{ID: "g_" + id, MetadataProjected: true, PersonsProjected: true}, nil
+}
+
+func (r *timedRouting) PersonsComplete(_ context.Context, _ string, ids []string) (bool, error) {
+	time.Sleep(r.rtt)
+	r.checked = append(r.checked, ids...)
+	return !r.incomplete, nil
 }
 
 // Owns the routing reads of multi-Corpus listings and facet counts: they run
-// concurrently, so two Corpora cost one round trip, not two, and a read
-// that panics answers 503 instead of crashing the process.
+// concurrently. Person coverage costs one more read of the generations
+// reached before the first error, even if a later read panics.
 func TestMultiCorpusRoutingReadsOverlap(t *testing.T) {
 	const rtt = 10 * time.Millisecond
 	ids := []string{"corpus_a", "corpus_b"}
-	metadata := url.QueryEscape(`[{"field":"metadata.language","any_of":["en"]}]`)
-	requests := map[string]func() *http.Request{
-		"records": func() *http.Request {
+	requests := map[string]func(string) *http.Request{
+		"records": func(field string) *http.Request {
+			metadata := url.QueryEscape(`[{"field":"` + field + `","any_of":["en"]}]`)
 			return httptest.NewRequest(http.MethodGet, "/v0/records?corpus_ids="+strings.Join(ids, ",")+"&metadata="+metadata, nil)
 		},
-		"facets": func() *http.Request {
-			req := httptest.NewRequest(http.MethodPost, "/v0/facets", strings.NewReader(`{"corpus_ids":["corpus_a","corpus_b"],"fields":[{"field":"metadata.language"}]}`))
+		"facets": func(field string) *http.Request {
+			req := httptest.NewRequest(http.MethodPost, "/v0/facets", strings.NewReader(`{"corpus_ids":["corpus_a","corpus_b"],"fields":[{"field":"`+field+`"}]}`))
 			req.Header.Set("Content-Type", "application/json")
 			return req
 		},
 	}
 	for name, request := range requests {
-		for _, panics := range []string{"", "corpus_b"} {
-			t.Run(name+"/panics="+panics, func(t *testing.T) {
+		for _, tc := range []struct {
+			field, panics string
+			incomplete    bool
+			status        int
+			checked       []string
+		}{
+			{"metadata.language", "", false, 200, nil},
+			{"metadata.language", "corpus_b", false, 503, nil},
+			{corpus.PersonsField, "", false, 200, []string{"g_corpus_a", "g_corpus_b"}},
+			{corpus.PersonsField, "corpus_b", true, 422, []string{"g_corpus_a"}},
+			{corpus.PersonsField, "corpus_a", true, 503, nil},
+		} {
+			t.Run(name+"/"+tc.field+"/panics="+tc.panics, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					keys := map[string]corpus.Scope{catalogReader: {Organization: "org_a", Actions: []string{"content:read"}, Corpora: []string{"*"}}}
-					handler, err := httpapi.New(knownCorpora{}, content.Service{Catalog: &memoryCatalog{}, Facets: &facetStorage{}}, retrieval.Service{Routing: timedRouting{rtt: rtt, panics: panics}}, uploads.Service{}, keys, catalogCursorKey)
+					routing := &timedRouting{rtt: rtt, panics: tc.panics, incomplete: tc.incomplete}
+					handler, err := httpapi.New(knownCorpora{}, content.Service{Catalog: &memoryCatalog{}, Facets: &facetStorage{}}, retrieval.Service{Routing: routing}, uploads.Service{}, keys, catalogCursorKey)
 					if err != nil {
 						t.Fatal(err)
 					}
-					req := request()
+					req := request(tc.field)
 					req.Header.Set("Authorization", "Bearer "+catalogReader)
 					w := httptest.NewRecorder()
 					started := time.Now()
 					handler.ServeHTTP(w, req)
-					want := http.StatusOK
-					if panics != "" {
-						want = http.StatusServiceUnavailable
+					elapsed := rtt
+					if len(tc.checked) > 0 {
+						elapsed += rtt
 					}
-					if w.Code != want || time.Since(started) != rtt {
-						t.Fatalf("status %d after %v; want %d after one %v round trip: %s", w.Code, time.Since(started), want, rtt, w.Body)
+					if w.Code != tc.status || time.Since(started) != elapsed || !slices.Equal(routing.checked, tc.checked) {
+						t.Fatalf("status %d in %v, checked %v; want %d in %v, checked %v: %s", w.Code, time.Since(started), routing.checked, tc.status, elapsed, tc.checked, w.Body)
 					}
 				})
 			})
