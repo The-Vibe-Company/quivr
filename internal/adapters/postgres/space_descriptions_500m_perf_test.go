@@ -15,6 +15,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
 	"github.com/The-Vibe-Company/quivr/internal/visibility"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -385,6 +386,11 @@ VALUES
 	cfg := basePool.Config()
 	cfg.MaxConns, cfg.MinConns = 1, 0
 	cfg.ConnConfig.Tracer = tracer
+	cfg.ConnConfig.OnNotice = func(_ *pgconn.PgConn, notice *pgconn.Notice) {
+		if notice.Code == "25P01" {
+			t.Errorf("coverage batch required an explicit transaction: %s", notice.Message)
+		}
+	}
 	if IsolatedAdapterDatabases() {
 		// Make the default PostgreSQL compiler consider even this small
 		// fixture. The real presence probe can exceed its cost threshold

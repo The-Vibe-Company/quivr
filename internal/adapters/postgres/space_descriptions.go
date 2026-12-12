@@ -41,7 +41,9 @@ func (s SpaceStore) readDescriptions(ctx context.Context, org string, ids []stri
 	db := database(ctx, s.Pool)
 	batch := &pgx.Batch{}
 	if db == s.Pool {
-		batch.Queue("SET LOCAL jit=off")
+		// This batch has no explicit BEGIN. SET LOCAL would also
+		// produce a no_active_sql_transaction warning on PostgreSQL.
+		batch.Queue(`SELECT set_config('jit','off',true)`)
 	}
 	args := []any{org, ""}
 	sql := describeVectorSpacesSQL(ctx, &args)
