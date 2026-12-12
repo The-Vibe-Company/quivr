@@ -164,11 +164,7 @@ func TestParallelRequestClaimsKeepRecordOrderAndCorrectionLineage(t *testing.T) 
 	if wa.Order != 1 || wb.Order != 2 || wp.Order != 3 || wp.VersionID == wa.VersionID || wp.PredecessorID != wb.VersionID {
 		t.Fatalf("lineage A=%+v B=%+v A-prime=%+v", wa, wb, wp)
 	}
-	for range 3 {
-		if _, err = journal.Advance(ctx); err != nil {
-			t.Fatal(err)
-		}
-	}
+	awaitJournalPublication(t, ctx, journal, "accepted requests")
 	feed, err := store.ReadChanges(ctx, org, c.ID, 0, 10, time.Hour)
 	if err != nil {
 		t.Fatal(err)

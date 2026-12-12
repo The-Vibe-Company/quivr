@@ -82,16 +82,8 @@ func TestDeliveryGroupAdmissionPipelinesPublicationProof(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	advance := func() {
-		t.Helper()
-		for range 2 {
-			if _, err := journal.Advance(ctx); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
 	record, version := f.publish("article", "first-version", "A neutral article")
-	advance()
+	awaitJournalPublication(t, ctx, journal, "delivery trigger")
 	evaluation := postgres.EvaluationStore{Pool: f.pool, Page: 1}
 	if _, err := evaluation.FanOut(ctx); err != nil {
 		t.Fatal(err)
@@ -153,7 +145,7 @@ func TestDeliveryGroupAdmissionPipelinesPublicationProof(t *testing.T) {
 		t.Fatalf("unpublished admission wrote attempts=%d", n)
 	}
 
-	advance()
+	awaitJournalPublication(t, ctx, journal, "delivery notice")
 	tracer.take()
 	attempts, refused, errs := ds.AdmitDeliveries(ctx, works, time.Hour, configured)
 	if errs[0] != nil || refused[0] != "" || attempts[0].Number != 1 || attempts[0].DeliveryID != works[0].DeliveryID {
