@@ -46,8 +46,10 @@ func (p *enrichmentPublication) read(ctx context.Context, fenced bool) error {
 	var err error
 	if fenced {
 		err = readJournal(ctx, p.tx, p.org, enrichmentGuardSQL+" FOR UPDATE OF r,v", args, dest...)
-	} else {
+	} else if journalGroupOf(ctx) != nil {
 		err = p.tx.QueryRow(ctx, enrichmentGuardSQL, args...).Scan(dest...)
+	} else {
+		err = readAfterLocks(ctx, p.tx, versionPublicationBatch(p.org, p.versionID), enrichmentGuardSQL, args, dest...)
 	}
 	if err == nil {
 		p.guard = g
@@ -57,14 +59,6 @@ func (p *enrichmentPublication) read(ctx context.Context, fenced bool) error {
 
 func prepareEnrichment(ctx context.Context, tx pgx.Tx, org string, seg content.Segmentation, g content.Generation, artifacts []content.Embedding) (journalFinish, error) {
 	group := journalGroupOf(ctx)
-	if group == nil {
-		if err := lockProjectionRouting(ctx, tx); err != nil {
-			return nil, err
-		}
-		if err := lockJournalVersion(ctx, tx, org, seg.VersionID); err != nil {
-			return nil, err
-		}
-	}
 	plugin := content.PluginOfRecipe(seg.Recipe)
 	p := &enrichmentPublication{
 		tx: tx, org: org, versionID: seg.VersionID, segmentationID: seg.ID, generationID: g.ID,
@@ -80,7 +74,7 @@ func prepareEnrichment(ctx context.Context, tx pgx.Tx, org string, seg content.S
 	g.IngestionRouting = route
 	p.preparedForOtherOwner = p.guard.source != nil && routedToAnotherPlugin(route, *p.guard.source, plugin)
 	if p.guard.eligible && p.hasArtifacts {
-		p.stage, err = prepareJournal(ctx, tx, func(stage pgx.Tx) error {
+		p.stage, err = stageWithRoutingLocked(ctx, tx, func(stage pgx.Tx) error {
 			if p.preparedForOtherOwner {
 				return coverOwnerProjection(ctx, stage, org, g, seg, artifacts)
 			}

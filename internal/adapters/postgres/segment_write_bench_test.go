@@ -533,6 +533,11 @@ func TestSaveSegmentationAndEmbeddingsStatementBounds(t *testing.T) {
 	}
 	segDataStmts, segTotalStmts, segTrips := tracer.Snapshot()
 	t.Logf("SaveSegmentation(N=%d): data_stmts=%d total_stmts=%d roundtrips=%d", n, segDataStmts, segTotalStmts, segTrips)
+	// Locks, segment rows, then progress and purge. Transaction control
+	// is excluded. Empty traces cannot prove the exchange bound.
+	if segDataStmts == 0 || segTrips == 0 || segTrips > 3 {
+		t.Fatalf("SaveSegmentation(N=%d) captured %d data statements over %d exchanges, want data in 1 to 3 exchanges", n, segDataStmts, segTrips)
+	}
 	if segDataStmts > 3 {
 		t.Fatalf("SaveSegmentation(N=%d) executed %d data statements, want <= 3", n, segDataStmts)
 	}

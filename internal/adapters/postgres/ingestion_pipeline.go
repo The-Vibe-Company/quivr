@@ -125,18 +125,12 @@ func (group *journalGroup) pipeline(ctx context.Context, tx pgx.Tx, preReads *pg
 		}
 	}
 
-	// commitJournalGroup already acquired lockProjectionRoutingSQL in Exchange 1,
-	// so only the legacy organization_journals fence statements are needed here.
+	// The first exchange already acquired the mode and routing fences.
 	reads := preReads
 	if reads == nil {
 		reads = &pgx.Batch{}
 	}
-	for _, q := range journalBatch(group.organization).QueuedQueries {
-		if q.SQL == lockProjectionRoutingSQL {
-			continue
-		}
-		reads.Queue(q.SQL, q.Arguments...)
-	}
+	queueJournalHead(reads, group.organization)
 	guards := make([]ingestionPipelineGuard, n)
 	reads.Queue(ingestionPipelineGuardSQL, group.organization, versions, generations, segmentations, events, plans, owners, vectors).Query(func(rows pgx.Rows) error {
 		var found int

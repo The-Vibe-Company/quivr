@@ -26,11 +26,18 @@ func lockJournal(ctx context.Context, tx pgx.Tx, org string) error {
 }
 
 func journalBatch(org string) *pgx.Batch {
-	batch := &pgx.Batch{}
-	batch.Queue(lockProjectionRoutingSQL, projectionRoutingLock, journalModeLock)
+	batch := routingLockBatch()
+	queueJournalHead(batch, org)
+	return batch
+}
+
+func queueJournalHead(batch *pgx.Batch, org string) {
 	batch.Queue(`INSERT INTO organization_journals(organization) SELECT $1 WHERE NOT `+parallelJournalSQL+` ON CONFLICT DO NOTHING`, org)
 	batch.Queue(`SELECT last_sequence FROM organization_journals WHERE organization=$1 AND NOT `+parallelJournalSQL+` FOR UPDATE`, org)
-	return batch
+}
+
+func (group *journalGroup) holdsJournal(org string) bool {
+	return group.locked && group.organization == org
 }
 
 // readJournal sends the fence and its first guarded read together. They are
@@ -38,12 +45,17 @@ func journalBatch(org string) *pgx.Batch {
 // acquired, including the preceding writer's commit under READ COMMITTED.
 func readJournal(ctx context.Context, tx pgx.Tx, org, query string, args []any, destinations ...any) error {
 	if group := journalGroupOf(ctx); group != nil {
-		if !group.locked || group.organization != org {
+		if !group.holdsJournal(org) {
 			return content.ErrInvalid
 		}
 		return tx.QueryRow(ctx, query, args...).Scan(destinations...)
 	}
-	batch := journalBatch(org)
+	return readAfterLocks(ctx, tx, journalBatch(org), query, args, destinations...)
+}
+
+// Keep the guarded SELECT separate so it observes the commits of writers
+// that held the preceding locks, even in a single network exchange.
+func readAfterLocks(ctx context.Context, tx pgx.Tx, batch *pgx.Batch, query string, args []any, destinations ...any) error {
 	batch.Queue(query, args...)
 	results := tx.SendBatch(ctx, batch)
 	defer results.Close()

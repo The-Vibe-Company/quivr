@@ -15,18 +15,16 @@ func (s ProjectionStore) SaveSegmentation(ctx context.Context, org string, resul
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if err = insertSegmentation(ctx, tx, org, result); err != nil {
+	finish, err := prepareSegmentation(ctx, tx, org, result)
+	if err != nil {
 		return err
+	}
+	if finish != nil {
+		if err = finish(); err != nil {
+			return err
+		}
 	}
 	return tx.Commit(ctx)
-}
-
-func insertSegmentation(ctx context.Context, tx pgx.Tx, org string, result content.Segmentation) error {
-	finish, err := prepareSegmentation(ctx, tx, org, result)
-	if err != nil || finish == nil {
-		return err
-	}
-	return finish()
 }
 
 // saveSegmentationSQL inserts the segmentation header and all of its segments
@@ -106,15 +104,11 @@ func prepareSegmentInsertBatch(segments []content.Segment) (segmentInsertBatch, 
 
 func prepareSegmentation(ctx context.Context, tx pgx.Tx, org string, result content.Segmentation) (journalFinish, error) {
 	if journalGroupOf(ctx) == nil {
-		if err := lockProjectionRouting(ctx, tx); err != nil {
-			return nil, err
-		}
-		if err := lockJournalVersion(ctx, tx, org, result.VersionID); err != nil {
-			return nil, err
-		}
 		// Parallel publishers already hold the Record when they lock its
 		// Version. Taking the Version first would invert that order.
-		if _, err := tx.Exec(ctx, lockVersionSQL, org, result.VersionID); err != nil {
+		locks := versionPublicationBatch(org, result.VersionID)
+		locks.Queue(lockVersionSQL, org, result.VersionID)
+		if err := tx.SendBatch(ctx, locks).Close(); err != nil {
 			return nil, err
 		}
 	}
@@ -352,17 +346,17 @@ func (s ProjectionStore) promoteAttempt(ctx context.Context, org string, seg con
 }
 
 func promoteCanonical(ctx context.Context, tx pgx.Tx, org string, seg content.Segmentation, g content.Generation) error {
-	if err := lockProjectionRouting(ctx, tx); err != nil {
-		return err
-	}
-	if err := lockJournalVersion(ctx, tx, org, seg.VersionID); err != nil {
-		return err
+	locks := versionPublicationBatch(org, seg.VersionID)
+	if group := journalGroupOf(ctx); group == nil {
+		queueJournalHead(locks, org)
+	} else if !group.holdsJournal(org) {
+		return content.ErrInvalid
 	}
 	var recordID, corpusID, desired string
 	var withdrawn, quarantined, ready, active bool
 	var digest, sourceMediaType *string
 	var routing []byte
-	err := readJournal(ctx, tx, org, `SELECT r.id,r.corpus_id,coalesce(r.desired_version_id,''),`+recordGoneSQL+`,v.quarantined,v.baseline_ready,
+	err := readAfterLocks(ctx, tx, locks, `SELECT r.id,r.corpus_id,coalesce(r.desired_version_id,''),`+recordGoneSQL+`,v.quarantined,v.baseline_ready,
  $3=`+routedGenerationSQL("r.organization", "r.corpus_id")+`,
  (SELECT digest FROM segmentations WHERE organization=$1 AND id=$4 AND version_id=$2),
  (SELECT ingestion_routing FROM `+effectiveGenerationsSQL+` WHERE id=$3),

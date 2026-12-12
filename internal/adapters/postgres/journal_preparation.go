@@ -13,14 +13,21 @@ import (
 // no-op. Rolling it back also releases the journal lock, so callers must fence
 // again before changing mutable state.
 func prepareJournal(ctx context.Context, tx pgx.Tx, prepare func(pgx.Tx) error) (pgx.Tx, error) {
+	if journalGroupOf(ctx) == nil {
+		if err := lockProjectionRouting(ctx, tx); err != nil {
+			return nil, err
+		}
+	}
+	return stageWithRoutingLocked(ctx, tx, prepare)
+}
+
+// The routing fence must predate the savepoint so a rollback keeps it.
+func stageWithRoutingLocked(ctx context.Context, tx pgx.Tx, prepare func(pgx.Tx) error) (pgx.Tx, error) {
 	if group := journalGroupOf(ctx); group != nil {
 		if group.locked {
 			return nil, content.ErrInvalid
 		}
 		return tx, prepare(tx)
-	}
-	if err := lockProjectionRouting(ctx, tx); err != nil {
-		return nil, err
 	}
 	stage, err := tx.Begin(ctx)
 	if err != nil {

@@ -292,10 +292,17 @@ func queueJournalRecordLocks(batch *pgx.Batch, org string, records []string) {
 	batch.Queue(`SELECT id FROM records WHERE organization=$1 AND id=ANY($2) AND `+parallelJournalSQL+` ORDER BY id FOR UPDATE`, org, keys)
 }
 
-func lockJournalVersion(ctx context.Context, tx pgx.Tx, org, version string) error {
-	// The Version-to-Record identity is immutable. Acquire its Record before
-	// any shared hash or mutable guard, then read canonical state afresh.
+// A writer always acquires the mode fence before the routing fence.
+func routingLockBatch() *pgx.Batch {
 	batch := &pgx.Batch{}
+	batch.Queue(lockProjectionRoutingSQL, projectionRoutingLock, journalModeLock)
+	return batch
+}
+
+// The Version-to-Record identity is immutable. Acquire its Record after
+// the mode and routing fences and before any hash or mutable guard.
+func versionPublicationBatch(org, version string) *pgx.Batch {
+	batch := routingLockBatch()
 	batch.Queue(`INSERT INTO journal_request_claims(organization,family,request_key)
  SELECT organization,'record',record_id FROM record_versions
  WHERE organization=$1 AND id=$2 AND `+parallelJournalSQL+`
@@ -306,7 +313,7 @@ func lockJournalVersion(ctx context.Context, tx pgx.Tx, org, version string) err
  FOR UPDATE OF c`, org, version)
 	batch.Queue(`SELECT r.id FROM records r JOIN record_versions v ON (v.organization,v.record_id)=(r.organization,r.id)
  WHERE v.organization=$1 AND v.id=$2 AND `+parallelJournalSQL+` FOR UPDATE OF r`, org, version)
-	return tx.SendBatch(ctx, batch).Close()
+	return batch
 }
 
 // batchPositionsSQL is a CTE for an ordered input batch. The writer CTE
