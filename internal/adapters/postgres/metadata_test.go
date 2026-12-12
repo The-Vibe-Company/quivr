@@ -254,16 +254,16 @@ func TestMetadataBatchFencesAndUpsertsInOneExchange(t *testing.T) {
 		t.Fatalf("metadata after batch: %v", got)
 	}
 
-	// A generation that is neither routed nor targeted is not writable: the
-	// batch succeeds without recording anything, in the same budget.
+	// A generation that is neither routed nor targeted is not writable.
+	// The guard must discard even a single value that jsonb would reject.
 	probe.reset()
-	if err = store.SaveProjectionMetadataBatch(ctx, scope.Organization, "unrouted-generation", []retrieval.VersionMetadata{{VersionID: first, Values: language("es")}}); err != nil {
+	if err = store.SaveProjectionMetadataBatch(ctx, scope.Organization, "unrouted-generation", []retrieval.VersionMetadata{{VersionID: first, Values: language("nul\x00")}}); err != nil {
 		t.Fatal(err)
 	}
 	if work := probe.snapshot(); work.Exchanges != 3 || work.Commits != 1 || work.Rollbacks != 0 {
 		t.Fatalf("unwritable metadata work: %+v", work)
 	}
-	if after := stored(); len(after) != 2 || after[first] != "en" {
+	if after := stored(); len(after) != 2 || after[first] != "en" || after[second] != "fr" {
 		t.Fatalf("unrouted generation wrote metadata: %v", after)
 	}
 
