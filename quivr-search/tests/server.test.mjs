@@ -2595,7 +2595,8 @@ test("POST /demo/uploads/image drives upload handshake for ingest and query mode
     },
     {
       type: "image/png",
-      bytes: SAMPLE_PNG,
+      // Large enough to span multiple reads before the signed PUT.
+      bytes: Buffer.concat([SAMPLE_PNG, Buffer.alloc(256 << 10, 0x5a)]),
       filename: `${"a".repeat(150)}.png`,
       expectSuffix: `${"a".repeat(116)}.png`,
     },
@@ -2625,6 +2626,12 @@ test("POST /demo/uploads/image drives upload handshake for ingest and query mode
     const put = storagePuts.at(-1);
     assert.equal(put.method, "PUT");
     assert.deepEqual(put.bytes, sample.bytes);
+    assert.equal(put.headers["content-length"], String(sample.bytes.length));
+    assert.deepEqual([...sessions.values()].at(-1).req, {
+      size_bytes: sample.bytes.length,
+      sha256: sha256Hex(sample.bytes),
+      media_type: sample.type,
+    });
     assert.equal(put.headers["content-type"], undefined, "PUT must only send granted upload_headers, never synthesize Content-Type");
     assert.match(put.headers["x-upload-signature"], /^sig-/);
     assert.equal(put.headers.authorization, undefined, "core API key must never be sent to storage PUT");

@@ -2,16 +2,15 @@
 import http from "node:http";
 import https from "node:https";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
-import { setTimeout as delay } from "node:timers/promises";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import zlib from "node:zlib";
 import { readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { dirname, extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { feedGuard, imageType, parseSuggestions } from "./feeds.mjs";
+import { feedGuard, parseSuggestions } from "./feeds.mjs";
 import { createFeed } from "./feed.mjs";
 import { boundsOf, createCatalog, statsQuery, topicsQuery } from "./catalog.mjs";
 import { alertRoutes } from "./alerts.mjs";
@@ -23,6 +22,7 @@ import { demoCorpora } from "./corpora.mjs";
 import { createExplorer, createHistory, FROM_SEARCH_CACHE, predicatesOf } from "./explore.mjs";
 import { serializeError } from "./search-request.mjs";
 import { createImages } from "./images.mjs";
+import { createMediaUpload } from "./media-upload.mjs";
 import { createPartContent } from "./part-content.mjs";
 import { createRecordReads } from "./record-reads.mjs";
 import { buildPageCsp, parseThumbnailImgOrigins } from "./csp.mjs";
@@ -211,6 +211,16 @@ const indexFor = (corpus) => {
   return catalogFor(corpus);
 };
 const readable = (options) => corpora.readable(options);
+const uploadMedia = createMediaUpload({
+  upstream,
+  written,
+  async authorizeCorpus(mode, requested, demo) {
+    const corpus = requested || demo;
+    const allowed = mode === "query" ? (await readable()).includes(corpus) : corpus === demo;
+    if (!allowed) throw fail(403, "Corpus non autorisé.");
+    return corpus;
+  },
+});
 const picked = corporaPicker({ readable, demo: corpora.demo });
 const views = createViews({ feedFor, indexFor, upstream });
 const explorer = createExplorer({
@@ -496,343 +506,6 @@ function joinFlight(flights, key, start, signal) {
   });
 }
 
-const MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024;
-const UPLOAD_IMAGE_TYPES = new Set([
-  "image/jpeg",
-  "image/png",
-  "image/webp",
-]);
-const UPLOAD_IMAGE_EXT = {
-  "image/jpeg": "jpg",
-  "image/png": "png",
-  "image/webp": "webp",
-};
-// Audio the audio-transcribe normalizer reads, sniffed from its first bytes.
-// The body is read whole within the server's 70 s request timeout: 25 MB
-// needs about 3 Mbit/s, and covers some 25 minutes of a 128 kbit/s MP3.
-const MAX_AUDIO_UPLOAD_BYTES = 25 * 1024 * 1024;
-// ISO base media brands of audio-only files; HEIC, AVIF and QuickTime are not.
-const AUDIO_MP4_BRANDS = new Set(["M4A ", "M4B ", "mp41", "mp42", "isom", "iso2", "iso4", "iso5", "iso6", "dash", "f4a ", "3gp4", "3gp5", "3gp6"]);
-const UPLOAD_AUDIO_EXT = {
-  "audio/mpeg": "mp3",
-  "audio/wav": "wav",
-  "audio/mp4": "m4a",
-  "audio/ogg": "ogg",
-  "audio/flac": "flac",
-  "audio/webm": "webm",
-};
-function audioType(bytes) {
-  if (!bytes || bytes.length < 12) return "";
-  const ascii = (from, to) => bytes.subarray(from, to).toString("latin1");
-  if (ascii(0, 4) === "RIFF" && ascii(8, 12) === "WAVE") return "audio/wav";
-  if (ascii(0, 4) === "OggS") return "audio/ogg";
-  if (ascii(0, 4) === "fLaC") return "audio/flac";
-  // EBML whose DocType is webm (Matroska in general is not offered inline).
-  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3)
-    return ascii(4, 64).includes("\x42\x82\x84webm") ? "audio/webm" : "";
-  if (ascii(4, 8) === "ftyp") return AUDIO_MP4_BRANDS.has(ascii(8, 12)) ? "audio/mp4" : "";
-  if (ascii(0, 3) === "ID3") return "audio/mpeg";
-  // An MPEG layer III frame: 11 sync bits, a known version, a valid bitrate and sample rate.
-  if (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0 && (bytes[1] & 0x18) !== 0x08 && (bytes[1] & 0x06) === 0x02 &&
-      bytes[2] >> 4 !== 0x0f && bytes[2] >> 4 !== 0 && ((bytes[2] >> 2) & 0x03) !== 0x03)
-    return "audio/mpeg";
-  return "";
-}
-// What each upload route accepts and how it names what it ingests.
-const UPLOAD_KINDS = {
-  image: {
-    types: UPLOAD_IMAGE_TYPES,
-    ext: UPLOAD_IMAGE_EXT,
-    maxBytes: MAX_IMAGE_UPLOAD_BYTES,
-    detect: imageType,
-    modes: new Set(["ingest", "query"]),
-    prefix: "img",
-    idempotency: "upload-image",
-    deadlineMs: 12000,
-    transferMs: 8000,
-    unsupported: "Format d’image non pris en charge (JPEG, PNG ou WebP attendu).",
-    tooLarge: "L’image dépasse la taille maximale de 10 Mo.",
-    empty: "Fichier image vide.",
-    mismatch: "Le contenu du fichier ne correspond pas au format d’image déclaré.",
-    slow: "La vérification de l’image a pris trop de temps. Réessayez.",
-    transferFailed: "Le transfert de l’image a échoué.",
-    rejected: "L’image a été refusée lors de la vérification.",
-  },
-  audio: {
-    types: new Set(Object.keys(UPLOAD_AUDIO_EXT)),
-    ext: UPLOAD_AUDIO_EXT,
-    maxBytes: MAX_AUDIO_UPLOAD_BYTES,
-    detect: audioType,
-    modes: new Set(["ingest"]),
-    prefix: "audio",
-    idempotency: "upload-audio",
-    deadlineMs: 60000,
-    transferMs: 45000,
-    unsupported: "Format audio non pris en charge (MP3, WAV, M4A, OGG, FLAC ou WebM attendu).",
-    tooLarge: "Le fichier audio dépasse la taille maximale de 25 Mo.",
-    empty: "Fichier audio vide.",
-    mismatch: "Le contenu du fichier ne correspond pas au format audio déclaré.",
-    slow: "La vérification du fichier audio a pris trop de temps. Réessayez.",
-    transferFailed: "Le transfert du fichier audio a échoué.",
-    rejected: "Le fichier audio a été refusé lors de la vérification.",
-  },
-};
-const UPLOAD_POLL_MAX = 25;
-const UPLOAD_POLL_DEADLINE_MS = 8500;
-function sanitizeFilename(raw) {
-  if (typeof raw !== "string") return "";
-  const base = raw.trim().split(/[/\\]+/).pop() || "";
-  const cleaned = base
-    .normalize("NFD")
-    .replace(/\p{M}/gu, "")
-    .replace(/[\x00-\x1f\x7f?#%]/g, "")
-    .replace(/\s+/g, "-")
-    .replace(/[^A-Za-z0-9._-]/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^\.+/, "")
-    .replace(/^-+|-+$/g, "");
-  if (!cleaned || cleaned === "." || cleaned === "..") return "";
-  if (cleaned.length <= 120) return cleaned;
-  const dot = cleaned.lastIndexOf(".");
-  if (dot > 0 && cleaned.length - dot <= 8) {
-    const ext = cleaned.slice(dot);
-    return cleaned.slice(0, 120 - ext.length).replace(/-+$/, "") + ext;
-  }
-  return cleaned.slice(0, 120);
-}
-async function uploadBlob(spec, req, url, demoCorpus, signal) {
-  const rawMode = url.searchParams.get("mode");
-  const mode = rawMode === null || rawMode === "" ? "ingest" : rawMode;
-  if (!spec.modes.has(mode))
-    throw fail(400, "Mode d’envoi invalide.");
-
-  const rawKey = url.searchParams.get("idempotency_key");
-  let uploadKey = "";
-  if (rawKey !== null && rawKey !== "") {
-    if (!/^[A-Za-z0-9:._-]{8,128}$/.test(rawKey))
-      throw fail(400, "Clé d’idempotence invalide.");
-    uploadKey = rawKey;
-  }
-
-  const rawCorpus = url.searchParams.get("corpus_id");
-  const targetCorpus =
-    rawCorpus === null || rawCorpus === "" ? demoCorpus : rawCorpus;
-  if (mode === "ingest") {
-    if (targetCorpus !== demoCorpus) throw fail(403, "Corpus non autorisé.");
-  } else {
-    const allowed = await readable();
-    if (!allowed.includes(targetCorpus))
-      throw fail(403, "Corpus non autorisé.");
-  }
-
-  const declaredType = (req.headers["content-type"] || "")
-    .split(";", 1)[0]
-    .trim()
-    .toLowerCase();
-  if (!spec.types.has(declaredType))
-    throw fail(415, spec.unsupported);
-
-  const declaredLength = req.headers["content-length"];
-  if (declaredLength !== undefined) {
-    const parsedLength = Number(declaredLength);
-    if (Number.isFinite(parsedLength) && parsedLength > spec.maxBytes)
-      throw fail(413, spec.tooLarge);
-  }
-
-  const chunks = [];
-  let size = 0;
-  // Keep the socket writable if the streamed upload exceeds the cap.
-  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-    size += chunk.length;
-    if (size > spec.maxBytes)
-      throw fail(413, spec.tooLarge);
-    chunks.push(chunk);
-  }
-  const bytes = Buffer.concat(chunks, size);
-  if (!bytes.length) throw fail(400, spec.empty);
-
-  const detected = spec.detect(bytes);
-  if (!detected || !spec.types.has(detected) || detected !== declaredType)
-    throw fail(415, spec.mismatch);
-
-  const sha256 = createHash("sha256").update(bytes).digest("hex");
-  const deadline = Date.now() + spec.deadlineMs;
-  const remainingMs = (cap = 8000) => {
-    const left = deadline - Date.now();
-    if (left <= 0) throw fail(503, spec.slow);
-    return Math.min(cap, left);
-  };
-
-  // 1. Create an upload session in Quivr core.
-  const created = await upstream(
-    "/v0/uploads",
-    "POST",
-    {
-      size_bytes: bytes.length,
-      sha256,
-      media_type: detected,
-    },
-    remainingMs(8000),
-    signal,
-  );
-  if (created.status < 200 || created.status >= 300) return created;
-  let session = created.data;
-  if (!session || typeof session !== "object" || typeof session.upload_id !== "string" || !session.upload_id)
-    throw fail(502, "Réponse du moteur invalide.");
-  const uploadId = session.upload_id;
-
-  // 2. Upload binary bytes and confirm when the core awaits transfer.
-  if (session.state === "awaiting_upload") {
-    if (session.upload_method && session.upload_method !== "PUT")
-      throw fail(502, "Réponse du moteur invalide.");
-    let uploadUrl;
-    try {
-      uploadUrl = new URL(session.upload_url);
-    } catch {
-      throw fail(502, "Réponse du moteur invalide.");
-    }
-    if (uploadUrl.protocol !== "http:" && uploadUrl.protocol !== "https:")
-      throw fail(502, "Réponse du moteur invalide.");
-
-    const putHeaders = {};
-    if (session.upload_headers && typeof session.upload_headers === "object") {
-      for (const [k, v] of Object.entries(session.upload_headers)) {
-        if (!k || typeof v !== "string") continue;
-        if (k.toLowerCase() === "host") continue;
-        putHeaders[k] = v;
-      }
-    }
-
-    let putRes;
-    try {
-      putRes = await fetch(uploadUrl.href, {
-        method: "PUT",
-        headers: putHeaders,
-        body: bytes,
-        redirect: "error",
-        signal: signal
-          ? AbortSignal.any([signal, AbortSignal.timeout(remainingMs(spec.transferMs))])
-          : AbortSignal.timeout(remainingMs(spec.transferMs)),
-      });
-    } catch (error) {
-      if (signal?.aborted) throw error;
-      if (error?.status) throw error;
-      throw fail(502, spec.transferFailed);
-    }
-    await putRes.body?.cancel();
-    if (!putRes.ok) {
-      if (putRes.status === 429 || putRes.status === 503)
-        throw fail(503, "Le stockage est momentanément indisponible. Réessayez.");
-      throw fail(502, spec.transferFailed);
-    }
-
-    // 3. Trigger checksum/size verification.
-    const confirmed = await upstream(
-      `/v0/uploads/${encodeURIComponent(uploadId)}/confirm`,
-      "POST",
-      undefined,
-      remainingMs(8000),
-      signal,
-    );
-    if (confirmed.status < 200 || confirmed.status >= 300) return confirmed;
-    session = confirmed.data;
-    if (!session || typeof session !== "object")
-      throw fail(502, "Réponse du moteur invalide.");
-  }
-
-  // 4. Poll until the upload reaches verified state with a blob_id.
-  // A transient verification failure returns `awaiting_upload`: retry /confirm
-  // so verification restarts instead of polling GET forever.
-  const pollStart = Date.now();
-  let attempt = 0;
-  while (session.state !== "verified") {
-    if (session.state === "rejected")
-      throw fail(422, session.error?.message || spec.rejected);
-    if (session.state === "expired")
-      throw fail(503, "La session d’envoi a expiré. Réessayez.");
-    const remaining = Math.min(
-      UPLOAD_POLL_DEADLINE_MS - (Date.now() - pollStart),
-      deadline - Date.now(),
-    );
-    if (attempt >= UPLOAD_POLL_MAX || remaining <= 0)
-      throw fail(503, spec.slow);
-    const waitMs = Math.min(50 * Math.pow(1.5, attempt), 500, remaining);
-    await delay(Math.max(10, Math.round(waitMs)), undefined, { signal });
-    attempt++;
-    const next =
-      session.state === "awaiting_upload"
-        ? await upstream(
-            `/v0/uploads/${encodeURIComponent(uploadId)}/confirm`,
-            "POST",
-            undefined,
-            remainingMs(4000),
-            signal,
-          )
-        : await upstream(
-            `/v0/uploads/${encodeURIComponent(uploadId)}`,
-            "GET",
-            undefined,
-            remainingMs(4000),
-            signal,
-          );
-    if (next.status < 200 || next.status >= 300) return next;
-    session = next.data;
-    if (!session || typeof session !== "object")
-      throw fail(502, "Réponse du moteur invalide.");
-  }
-
-  const blobId = session.blob_id;
-  if (typeof blobId !== "string" || !blobId)
-    throw fail(502, "Réponse du moteur invalide.");
-
-  if (mode === "query") {
-    return {
-      status: 200,
-      data: {
-        blob_id: blobId,
-        media_type: detected,
-        size_bytes: bytes.length,
-        sha256,
-      },
-    };
-  }
-
-  const nonce = uploadKey || randomUUID();
-  const suffix = sanitizeFilename(url.searchParams.get("filename") || "");
-  const recordKey = suffix
-    ? `${spec.prefix}/${nonce}/${suffix}`
-    : `${spec.prefix}/${nonce}.${spec.ext[detected]}`;
-  const ingest = await written(
-    await upstream(
-      "/v0/records",
-      "POST",
-      {
-        idempotency_key: `${spec.idempotency}:${nonce}`,
-        source: {
-          corpus_id: targetCorpus,
-          namespace: "web-demo",
-          record_key: recordKey,
-        },
-        content: {
-          kind: "blob",
-          blob_id: blobId,
-          media_type: detected,
-        },
-      },
-      remainingMs(8000),
-      signal,
-    ),
-  );
-  if (ingest.status < 200 || ingest.status >= 300) return ingest;
-  return {
-    status: 202,
-    data: {
-      blob_id: blobId,
-      receipt: ingest.data,
-      record_id: ingest.data?.record_id ?? null,
-    },
-  };
-}
 const CONTENT_VARIANTS = new Set(["original", "thumbnail", "preview"]);
 function decodeSegment(raw) {
   let decoded;
@@ -1822,9 +1495,12 @@ async function handle(req, res) {
       else if (path === "/demo/sources/rename" && req.method === "POST")
         response = await renameSource(req, id);
       else if ((path === "/demo/uploads/image" || path === "/demo/uploads/audio") && req.method === "POST") {
-        const client = abortOnDisconnect(req, res).signal;
-        const spec = path === "/demo/uploads/audio" ? UPLOAD_KINDS.audio : UPLOAD_KINDS.image;
-        response = await uploadBlob(spec, req, url, id, client);
+        response = await uploadMedia(req, {
+          kind: path === "/demo/uploads/audio" ? "audio" : "image",
+          params: url.searchParams,
+          demoCorpus: id,
+          signal: abortOnDisconnect(req, res).signal,
+        });
       } else if (path === "/v0/search" && req.method === "POST") {
         const body = await jsonBody(req);
         const allowed = await readable();
