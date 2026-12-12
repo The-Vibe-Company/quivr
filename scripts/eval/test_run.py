@@ -24,6 +24,20 @@ def timing(encoding, elapsed):
     return {'client_ms': elapsed + 2.0, 'elapsed_ms': elapsed, 'query_encoding_ms': encoding, 'index_query_ms': 1, 'hydration_ms': 1, 'plugin_rounds_ms': 1}
 
 
+class DocumentParts(unittest.TestCase):
+    def test_submit_only_available_text_without_changing_roles_or_offsets(self):
+        for title, body, expected in (
+                ('A heading', '', [('title', 'A heading')]),
+                ('', '  A line', [('body', '  A line')]),
+                ('A heading', 'A line', [('title', 'A heading'), ('body', 'A line')])):
+            with self.subTest(title=title, body=body):
+                command = run.command('corpus', 'sample', 'doc', {'title': title, 'text': body})
+                parts = command['content']['parts']
+                self.assertEqual([(p['role'], p['content']['text']) for p in parts], expected)
+        with self.assertRaisesRegex(trec.SetError, 'row-42'):
+            run.command('corpus', 'sample', 'row-42', {'title': '', 'text': '   '})
+
+
 class DatasetCLI(unittest.TestCase):
     def test_ci_previews_the_licence_tiers_without_preparing_data(self):
         # CLI admission has its own owner; prepare owns restriction and conversion.
