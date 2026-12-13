@@ -18,19 +18,19 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-type backfillWindowQueryCapture struct {
+type backfillQueryCapture struct {
 	mu      sync.Mutex
-	queries []capturedWindowQuery
+	queries []capturedBackfillQuery
 }
 
-type capturedWindowQuery struct {
+type capturedBackfillQuery struct {
 	sql  string
 	args []any
 }
 
-func (c *backfillWindowQueryCapture) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+func (c *backfillQueryCapture) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
 	c.mu.Lock()
-	c.queries = append(c.queries, capturedWindowQuery{
+	c.queries = append(c.queries, capturedBackfillQuery{
 		sql:  d.SQL,
 		args: append([]any(nil), d.Args...),
 	})
@@ -38,14 +38,18 @@ func (c *backfillWindowQueryCapture) TraceQueryStart(ctx context.Context, _ *pgx
 	return ctx
 }
 
-func (*backfillWindowQueryCapture) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+func (*backfillQueryCapture) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
-func (c *backfillWindowQueryCapture) takeWindowQueries() []capturedWindowQuery {
+func (c *backfillQueryCapture) takeWindowQueries() []capturedBackfillQuery {
+	return c.takeQueriesContaining("WITH record_window AS MATERIALIZED")
+}
+
+func (c *backfillQueryCapture) takeQueriesContaining(fragment string) []capturedBackfillQuery {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var out []capturedWindowQuery
+	var out []capturedBackfillQuery
 	for _, q := range c.queries {
-		if strings.Contains(q.sql, "WITH record_window AS MATERIALIZED") {
+		if strings.Contains(q.sql, fragment) {
 			out = append(out, q)
 		}
 	}
@@ -198,6 +202,50 @@ FROM inserted_files f`, org, prefix, corpusID, "plugin:"+pluginID+"@0.1.0", spac
 	}
 }
 
+// seedBackfillPagingCorpus is the mixed 4,121-Version fixture from the scope
+// count timeout. The paging and count tests each exercise their own query.
+func seedBackfillPagingCorpus(t *testing.T, ctx context.Context, pool *pgxpool.Pool, org, corpusID string, after time.Time) (string, content.Generation) {
+	t.Helper()
+	opID, g := seedBackfillWindowCorpus(t, ctx, pool, org, corpusID)
+	before := after.Add(-24 * time.Hour)
+	if _, err := pool.Exec(ctx, `UPDATE backfills SET accepted_after=$3 WHERE organization=$1 AND operation_id=$2`, org, opID, after); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unpublished records with NULL current_version_id must not interfere with
+	// keyset cursor ordering or window termination.
+	if _, err := pool.Exec(ctx, `INSERT INTO records(organization,id,corpus_id,namespace,record_key,current_version_id)
+VALUES($1,'null-r-1',$2,'ns','null-1',NULL),($1,'null-r-2',$2,'ns','null-2',NULL)`, org, corpusID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Window 1 (1..2000): 100% covered or ineligible across every exclusion reason.
+	seedBackfillVersions(t, ctx, pool, org, corpusID, 1, 700, false, true, true, after)    // already covered
+	seedBackfillVersions(t, ctx, pool, org, corpusID, 701, 1200, true, true, false, after) // withdrawn
+	seedBackfillVersions(t, ctx, pool, org, corpusID, 1201, 1500, false, true, false, after)
+	if _, err := pool.Exec(ctx, `INSERT INTO tombstones(organization,record_id)
+SELECT $1,$2||'r-'||lpad(i::text,8,'0') FROM generate_series(1201,1500) i`, org, corpusID+"-"); err != nil {
+		t.Fatal(err)
+	}
+	seedBackfillVersions(t, ctx, pool, org, corpusID, 1501, 1800, false, false, false, after) // unenriched
+	seedBackfillVersions(t, ctx, pool, org, corpusID, 1801, 2000, false, true, false, before) // before accepted_after
+
+	// Window 2 (2001..4000): a second full window that is 100% already covered.
+	seedBackfillVersions(t, ctx, pool, org, corpusID, 2001, 4000, false, true, true, after)
+
+	// Window 3 (4001..4120): 120 versions with mixed gaps so eligible count (> 50)
+	// exceeds the page limit and forces multi-page resumption within the window.
+	seedBackfillVersions(t, ctx, pool, org, corpusID, 4001, 4050, false, true, false, after) // 50 eligible
+	seedBackfillVersions(t, ctx, pool, org, corpusID, 4051, 4060, false, true, true, after)  // 10 covered gap
+	seedBackfillVersions(t, ctx, pool, org, corpusID, 4061, 4070, true, true, false, after)  // 10 withdrawn gap
+	seedBackfillVersions(t, ctx, pool, org, corpusID, 4071, 4120, false, true, false, after) // 50 eligible
+
+	// The last short page has an ineligible suffix after its final candidate.
+	seedBackfillVersions(t, ctx, pool, org, corpusID, 4121, 4121, true, false, false, after)
+
+	return opID, g
+}
+
 type windowBackfillPlugin struct {
 	backfill.Deriver
 }
@@ -232,7 +280,7 @@ func TestBackfillCandidatesKeysetWindowAdvancementAndPaging(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	basePool := indexedAdapterPool(t, ctx)
-	capture := &backfillWindowQueryCapture{}
+	capture := &backfillQueryCapture{}
 	cfg := basePool.Config()
 	cfg.ConnConfig.Tracer = capture
 	tracedPool, err := pgxpool.NewWithConfig(ctx, cfg)
@@ -243,49 +291,13 @@ func TestBackfillCandidatesKeysetWindowAdvancementAndPaging(t *testing.T) {
 
 	const org = "example-window"
 	const corpusID = "multi"
-	opID, g := seedBackfillWindowCorpus(t, ctx, basePool, org, corpusID)
-	// Start with the one-time scope count already recorded. The scope and
-	// control test owns that count; this fixture exercises candidate paging.
+	after := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	opID, g := seedBackfillPagingCorpus(t, ctx, basePool, org, corpusID, after)
+	// Paging starts with the one-time count already recorded.
 	if _, err := basePool.Exec(ctx, `UPDATE operations SET counters='{"versions_in_scope":100}'
 WHERE organization=$1 AND id=$2`, org, opID); err != nil {
 		t.Fatalf("record initial scope count: %v", err)
 	}
-	after := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
-	before := after.Add(-24 * time.Hour)
-	if _, err := basePool.Exec(ctx, `UPDATE backfills SET accepted_after=$3 WHERE organization=$1 AND operation_id=$2`, org, opID, after); err != nil {
-		t.Fatal(err)
-	}
-
-	// Unpublished records with NULL current_version_id must not interfere with
-	// keyset cursor ordering or window termination.
-	if _, err := basePool.Exec(ctx, `INSERT INTO records(organization,id,corpus_id,namespace,record_key,current_version_id)
-VALUES($1,'null-r-1',$2,'ns','null-1',NULL),($1,'null-r-2',$2,'ns','null-2',NULL)`, org, corpusID); err != nil {
-		t.Fatal(err)
-	}
-
-	// Window 1 (1..2000): 100% covered or ineligible across every exclusion reason.
-	seedBackfillVersions(t, ctx, basePool, org, corpusID, 1, 700, false, true, true, after)    // already covered
-	seedBackfillVersions(t, ctx, basePool, org, corpusID, 701, 1200, true, true, false, after) // withdrawn
-	seedBackfillVersions(t, ctx, basePool, org, corpusID, 1201, 1500, false, true, false, after)
-	if _, err := basePool.Exec(ctx, `INSERT INTO tombstones(organization,record_id)
-SELECT $1,$2||'r-'||lpad(i::text,8,'0') FROM generate_series(1201,1500) i`, org, corpusID+"-"); err != nil {
-		t.Fatal(err)
-	}
-	seedBackfillVersions(t, ctx, basePool, org, corpusID, 1501, 1800, false, false, false, after) // unenriched
-	seedBackfillVersions(t, ctx, basePool, org, corpusID, 1801, 2000, false, true, false, before) // before accepted_after
-
-	// Window 2 (2001..4000): a second full window that is 100% already covered.
-	seedBackfillVersions(t, ctx, basePool, org, corpusID, 2001, 4000, false, true, true, after)
-
-	// Window 3 (4001..4120): 120 versions with mixed gaps so eligible count (> 50)
-	// exceeds the page limit and forces multi-page resumption within the window.
-	seedBackfillVersions(t, ctx, basePool, org, corpusID, 4001, 4050, false, true, false, after) // 50 eligible
-	seedBackfillVersions(t, ctx, basePool, org, corpusID, 4051, 4060, false, true, true, after)  // 10 covered gap
-	seedBackfillVersions(t, ctx, basePool, org, corpusID, 4061, 4070, true, true, false, after)  // 10 withdrawn gap
-	seedBackfillVersions(t, ctx, basePool, org, corpusID, 4071, 4120, false, true, false, after) // 50 eligible
-
-	// The last short page has an ineligible suffix after its final candidate.
-	seedBackfillVersions(t, ctx, basePool, org, corpusID, 4121, 4121, true, false, false, after)
 
 	var wantIDs []string
 	for i := 4001; i <= 4050; i++ {
@@ -400,6 +412,64 @@ SELECT $1,$2||'r-'||lpad(i::text,8,'0') FROM generate_series(1201,1500) i`, org,
 	}
 }
 
+// Owns the scope count's buffer-work budget on the mixed paging fixture
+// before autoanalyze can correct the planner's cardinality estimates.
+func TestBackfillScopeCountUsesIndexedLookups(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	pool := indexedAdapterPool(t, ctx)
+
+	// Exclude autoanalyze on the newly loaded scope relations. This lock is
+	// compatible with the fixture inserts and the count's AccessShareLock.
+	statsLock, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer statsLock.Rollback(context.Background())
+	if _, err := statsLock.Exec(ctx, `LOCK TABLE records, record_versions, accepted_revisions,
+ ingestion_receipts, tombstones, projection_coverage IN SHARE UPDATE EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+
+	const org = "example-window"
+	opID, _ := seedBackfillPagingCorpus(t, ctx, pool, org, "multi", time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC))
+	capture := &backfillQueryCapture{}
+	cfg := pool.Config()
+	cfg.ConnConfig.Tracer = capture
+	cfg.ConnConfig.RuntimeParams["random_page_cost"] = "1.1" // The adapter CI setting.
+	tracedPool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tracedPool.Close()
+
+	if _, err := (BackfillStore{Pool: tracedPool}).CarryBackfillSpaces(ctx, org, opID); err != nil {
+		t.Fatalf("carry spaces and count scope: %v", err)
+	}
+	op, err := (OperationStore{Pool: pool}).Operation(ctx, org, opID)
+	if err != nil || op.Counters["versions_in_scope"] != 100 {
+		t.Fatalf("versions_in_scope = %d (%v), want 100", op.Counters["versions_in_scope"], err)
+	}
+	queries := capture.takeQueriesContaining("SELECT count(*) FROM")
+	if len(queries) != 1 {
+		t.Fatalf("observed %d count queries, want 1", len(queries))
+	}
+
+	var raw []byte
+	if err := tracedPool.QueryRow(ctx, "EXPLAIN (ANALYZE, BUFFERS, SETTINGS, TIMING OFF, FORMAT JSON) "+queries[0].sql, queries[0].args...).Scan(&raw); err != nil {
+		t.Fatalf("explain scope count: %v", err)
+	}
+	// The original plan touches 232k buffers. Allow headroom above the 130k
+	// from the indexed lookups, without permitting repeated generation scans.
+	const maxBlocks = 175_000
+	blocks := queueWorkBlocks(t, raw)
+	if blocks > maxBlocks {
+		t.Fatalf("scope count touched %d shared blocks, budget %d\n%s", blocks, maxBlocks, raw)
+	}
+	t.Logf("scope count touched %d shared blocks\n%s", blocks, raw)
+}
+
 // Owns the EXPLAIN access-path contract of BackfillCandidates: each window uses
 // records_by_current_version Index Scan bounded to the window size (never a
 // full-corpus Seq Scan or unbounded current_versions materialization), and
@@ -410,7 +480,7 @@ func TestBackfillCandidatesUsesBoundedIndexScan(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	basePool := indexedAdapterPool(t, ctx)
-	capture := &backfillWindowQueryCapture{}
+	capture := &backfillQueryCapture{}
 	cfg := basePool.Config()
 	cfg.ConnConfig.Tracer = capture
 	tracedPool, err := pgxpool.NewWithConfig(ctx, cfg)
