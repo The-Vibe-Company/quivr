@@ -215,6 +215,8 @@ func newGRPCConnPool(target string, config *tls.Config, size int) (*grpcConnPool
 			target,
 			grpc.WithTransportCredentials(transport),
 			grpc.WithDefaultServiceConfig(grpcServiceConfig),
+			grpc.WithChainUnaryInterceptor(integrationUnary),
+			grpc.WithChainStreamInterceptor(integrationStream),
 			grpc.WithInitialWindowSize(grpcInitialWindowSize),
 			grpc.WithInitialConnWindowSize(grpcInitialConnWindowSize),
 			grpc.WithConnectParams(grpc.ConnectParams{
