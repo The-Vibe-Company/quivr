@@ -18,28 +18,28 @@
     "perf": "node perf/measure.mjs"
   },
   "dependencies": {
-    "@ai-sdk/mcp": "^1.0.110",
-    "@ai-sdk/openai": "^3.0.148",
-    "@ai-sdk/openai-compatible": "^2.0.96",
-    "@ai-sdk/react": "^3.0.348",
+    "@ai-sdk/mcp": "^2.0.119",
+    "@ai-sdk/openai": "^4.0.140",
+    "@ai-sdk/openai-compatible": "^3.0.109",
+    "@ai-sdk/react": "^4.0.210",
     "@json-render/core": "^0.24.0",
     "@json-render/react": "^0.24.0",
     "@phosphor-icons/react": "^2.1.10",
-    "@ui-sdk/core": "^0.1.0-beta.25",
-    "@ui-sdk/react": "^0.1.0-beta.25",
-    "ai": "^6.0.345",
+    "@ui-sdk/core": "^0.1.0-beta.26",
+    "@ui-sdk/react": "^0.1.0-beta.26",
+    "ai": "^7.1.14",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "streamdown": "^2.8.2",
+    "streamdown": "^2.8.3",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@playwright/test": "^1.64.1",
-    "@types/node": "^26.6.5",
-    "@types/react": "^19.1.9",
+    "@playwright/test": "^1.66.1",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.1.7",
-    "@vitejs/plugin-react": "^6.1.2",
-    "typescript": "^7.0.2",
-    "vite": "^8.3.4"
+    "@vitejs/plugin-react": "^6.3.1",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4"
   }
 }
