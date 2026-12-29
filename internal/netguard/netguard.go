@@ -33,6 +33,13 @@ func Allowed(ip netip.Addr) bool {
 	if !ip.IsValid() || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
 		return false
 	}
+	// IsGlobalUnicast also accepts IPv6 space IANA has never allocated for
+	// global unicast (4000::1, 200::1) and special-purpose blocks outside
+	// it (5f00::/16 SRv6 SIDs, 100:0:0:1::/64 dummy). Public IPv6
+	// destinations live in 2000::/3; fail closed outside it.
+	if ip.Is6() && !globalUnicast6.Contains(ip) {
+		return false
+	}
 	for _, p := range nonPublic {
 		if p.Contains(ip) {
 			return false
@@ -68,6 +75,8 @@ func CheckLiteral(host string) error {
 	return nil
 }
 
+var globalUnicast6 = netip.MustParsePrefix("2000::/3")
+
 // nonPublic lists special-purpose ranges that IsGlobalUnicast accepts,
 // including IPv6 prefixes that embed an IPv4 target.
 var nonPublic = []netip.Prefix{
@@ -86,7 +95,9 @@ var nonPublic = []netip.Prefix{
 	netip.MustParsePrefix("64:ff9b:1::/48"),  // local NAT64
 	netip.MustParsePrefix("100::/64"),        // discard
 	netip.MustParsePrefix("2001::/32"),       // Teredo
+	netip.MustParsePrefix("2001:2::/48"),     // benchmarking
 	netip.MustParsePrefix("2001:db8::/32"),   // documentation
+	netip.MustParsePrefix("3fff::/20"),       // documentation
 	netip.MustParsePrefix("2002::/16"),       // 6to4
 	netip.MustParsePrefix("fec0::/10"),       // site-local (deprecated)
 }
